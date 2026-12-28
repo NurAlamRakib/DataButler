@@ -1409,6 +1409,9 @@ def test_streamlit_ui_smoke(monkeypatch):
     assert any("Error:" in e.value for e in at.error)
     at.chat_input[0].set_value("summary").run()
     assert not at.exception
+    at.chat_input[0].set_value("how many culm have?").run()
+    assert not at.exception
+    assert any("Column count" in m.label and m.value == "9" for m in at.metric)   # 8 cleaned columns + Net
     assert len(at.get("download_button")) == 1
 
     # pasting a whole help line (command + description) must work - not fail as a filter/column error
@@ -1572,6 +1575,40 @@ def test_pasted_help_lines_execute_on_single_month_csv(tmp_path):
     with pytest.raises(ParseError) as excinfo:
         s2.execute("show me the weather forecast")
     assert "couldn't find a column" not in str(excinfo.value).lower()
+
+
+def test_how_many_columns_and_typo_tolerant_counts(tmp_path):
+    src = _single_month_export(tmp_path)
+    s = DataSession(src, output_dir=tmp_path, relative_base=tmp_path)
+    assert len(s.df.columns) == 4 and len(s.df) == 6
+
+    column_questions = [
+        "how many columns", "how many columns?", "how many columns are there?",
+        "how many columns does the table have", "how many columns does my file have",
+        "how many columns in the data", "column count", "count columns", "number of columns",
+        "total of columns", "how many fields", "how many colums are there",
+        "how many culm have?", "how many culms", "how many colunms does it have",
+    ]
+    for text in column_questions:
+        r = s.execute(text)[0]
+        assert r.kind == "scalar" and r.title == "Column count" and r.value == 4.0, text
+        assert "4 columns" in r.message and "6 rows" in r.message
+
+    for text in ["how many rows", "how many recods are there", "row count", "count records"]:
+        r = s.execute(text)[0]
+        assert r.kind == "scalar" and r.value == 6.0, text
+
+    # ordinary questions are not turned into counts
+    for text in ["how many values", "how many people are there", "how many cells"]:
+        with pytest.raises(ParseError):
+            s.execute(text)
+
+    # big-file SQL mode answers the same question
+    big_out = tmp_path / "big_cols"; big_out.mkdir()
+    sb = DataSession(src, force_big=True, output_dir=big_out, relative_base=tmp_path)
+    r = sb.execute("how many culm have?")[0]
+    assert r.kind == "scalar" and r.title == "Column count" and r.value == 4.0
+    assert "4 columns" in r.message and "6 rows" in r.message
 
 
 def test_suggestions_always_execute_and_single_month_uses_week(tmp_path):

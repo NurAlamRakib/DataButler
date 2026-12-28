@@ -174,7 +174,7 @@ def _render_result(res) -> None:
     if res.kind == "scalar":
         val = "no values" if res.value is None else fmt_num(res.value)
         st.metric(res.title, val)
-        if res.message and "where" in res.message:
+        if res.message and res.message != f"{res.title}: {val}":
             st.caption(res.message)
         return
     if res.kind in {"table", "chart"} and res.df is not None:

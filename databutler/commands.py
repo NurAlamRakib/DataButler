@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -87,6 +88,7 @@ HELP_SECTIONS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
         ("top 5 customers by sales", "top / bottom N groups"),
         ("top 10 rows by sales", "preview the biggest rows"),
         ("how many rows", "row count"),
+        ("how many columns", "column count (also: 'column count', 'how many columns are there')"),
     )),
     ("📈", "CHARTS (saved into the Excel report)", (
         ("chart total sales by region", ""),
@@ -699,6 +701,82 @@ _RE_COUNT_ROWS = re.compile(
     r"(?:row|record)\s+count|count\s+(?:the\s+)?(?:rows?|records?|entries?))$",
     re.I,
 )
+_RE_COUNT_COLS = re.compile(
+    r"^(?:how\s+many\s+(?:columns?|cols?|fields?)"
+    r"(?:\s+(?:are\s+there|do\s+(?:we|i|you)\s+have|does\s+(?:the\s+|this\s+|my\s+)?(?:data|table|file|dataset|sheet|workbook|it)\s+have|"
+    r"(?:we|i|you|it|the\s+(?:data|table|file|dataset|sheet))\s+have|have|"
+    r"in\s+(?:the\s+|this\s+|my\s+)?(?:data|table|file|dataset|sheet|workbook)))?|"
+    r"(?:number|count|total)\s+of\s+(?:columns?|cols?|fields?)|"
+    r"(?:column|columns|col|cols|field|fields)\s+count|"
+    r"count\s+(?:the\s+|all\s+|my\s+)?(?:columns?|cols?|fields?))$",
+    re.I,
+)
+
+# Common misspellings / synonyms people type for column and row questions.
+_COUNT_COL_WORDS = (
+    "columns", "column", "cols", "col", "fields", "field", "colums", "colum", "coloum", "coloumn",
+    "cloumn", "colunm", "culm", "culms", "culomn", "colmn", "colmns", "feild", "feilds",
+)
+_COUNT_ROW_WORDS = (
+    "rows", "row", "records", "record", "entries", "entry", "recods", "recrods", "entrie",
+)
+_COUNT_STOPWORDS = {
+    "the", "a", "an", "this", "that", "my", "your", "our", "it", "there", "are", "is", "do", "does",
+    "we", "i", "you", "have", "has", "in", "of", "on", "for", "to", "and", "data", "table", "file",
+    "dataset", "sheet", "workbook", "set", "total", "number", "count", "many", "how",
+    # ordinary words that must NOT be fuzzy-matched into column/row words
+    "cells", "words", "values", "people", "items", "lines", "chars", "things", "pages",
+}
+
+
+def _fuzzy_count_kind(text: str) -> str | None:
+    """Typo-tolerant 'how many columns/rows ...' detector (e.g. 'how many culm have?')."""
+    low = re.sub(r"[^a-z0-9\s]+", " ", str(text).casefold())
+    words = [w for w in low.split() if w]
+    joined = " ".join(words)
+    rest: list[str] | None = None
+    if joined.startswith("how many "):
+        rest = words[2:]
+    elif joined.startswith("total number of "):
+        rest = words[3:]
+    elif joined.startswith("number of "):
+        rest = words[2:]
+    elif joined.startswith("count "):
+        rest = words[1:]
+    if not rest:
+        return None
+    target = next((w for w in rest if w not in _COUNT_STOPWORDS), None)
+    if target is None:
+        return None
+    if target in _COUNT_COL_WORDS:
+        return "columns"
+    if target in _COUNT_ROW_WORDS:
+        return "rows"
+    best_kind, best_ratio = None, 0.0
+    for kind, vocab in (("columns", _COUNT_COL_WORDS[:6]), ("rows", _COUNT_ROW_WORDS[:6])):
+        for v in vocab:
+            ratio = SequenceMatcher(None, target, v).ratio()
+            if ratio > best_ratio:
+                best_kind, best_ratio = kind, ratio
+    return best_kind if best_ratio >= 0.72 else None
+
+
+def _count_rows_step(raw: str) -> Step:
+    return Step("aggregate", {"values": [], "agg": "count", "groups": [], "filter": None, "limit": None, "sort_dir": None, "top_label": None}, raw=raw)
+
+
+def _parse_count_question(text: str, raw: str) -> Step | None:
+    """'how many columns', 'column count', 'how many culm have?' -> count step; None if not a count question."""
+    if _RE_COUNT_COLS.match(text):
+        return Step("count_columns", {}, raw=raw)
+    if _RE_COUNT_ROWS.match(text):
+        return _count_rows_step(raw)
+    kind = _fuzzy_count_kind(text)
+    if kind == "columns":
+        return Step("count_columns", {}, raw=raw)
+    if kind == "rows":
+        return _count_rows_step(raw)
+    return None
 _RE_WHERE_SPLIT = re.compile(r"\s+where\s+(?P<cond>.+)$", re.I)
 _RE_COND_FALLBACK = re.compile(r"^.+(?:=|==|!=|<>|>=|<=|>|<|\bis\b|\bcontains\b|\bin\b)\s*\S+.*$", re.I)
 
@@ -843,6 +921,9 @@ def parse_command(text: str, df: pd.DataFrame) -> Step:
         return Step("columns", {}, raw=raw)
     if _RE_SUMMARY.match(_strip_question(t)) or _RE_SUMMARY.match(t):
         return Step("summary", {}, raw=raw)
+    counted = _parse_count_question(t, raw)
+    if counted is not None:
+        return counted
     if low in _META_PREVIEW:
         return Step("preview", {"n": 20, "which": "head"}, raw=raw)
     if _RE_CLEAR.match(t):
@@ -1470,6 +1551,12 @@ class DataSession:
             lines = [f"{i + 1}. {c}  ({_kind_label(self.df[c])})" for i, c in enumerate(self.df.columns)]
             return CommandResult(title="Columns", kind="text",
                                  message=f"{len(self.df.columns)} columns, {len(self.df):,} rows:\n" + "\n".join(lines))
+        if action == "count_columns":
+            n_cols = len(self.df.columns)
+            n_rows = self.engine.count() if self.big and self.engine is not None else len(self.df)
+            msg = f"There are {n_cols} columns and {n_rows:,} rows. Type 'show columns' to list them."
+            return CommandResult(title="Column count", kind="scalar", value=float(n_cols), message=msg,
+                                 df=pd.DataFrame({"Metric": ["Column count"], "Value": [n_cols]}))
         if action == "undo":
             return self._exec_undo()
         if action == "clear":
@@ -2513,7 +2600,7 @@ class DataSession:
         """Execute a parsed step against the DuckDB-backed working view."""
         action = step.action
         eng = self.engine
-        if action in {"help", "columns", "clear", "chart_last", "save", "undo"}:
+        if action in {"help", "columns", "count_columns", "clear", "chart_last", "save", "undo"}:
             return self._run(step)
 
         if action == "aggregate":

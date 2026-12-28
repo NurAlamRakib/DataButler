@@ -119,7 +119,8 @@ Type commands the way you would ask a colleague. Case, punctuation, "please", "s
 | `top 5 customers by total amount` | Top / bottom N groups (`bottom 5 products by units`) |
 | `which region has the highest total amount` | The winning group (also `lowest`, `most`, `least`) |
 | `total amount by region and product` | Multi-column grouping |
-| `how many rows` | Row count |
+| `how many rows` | Row count (small typos like `how many recods` are understood too) |
+| `how many columns` | Column count (`column count`, `number of columns`, `how many columns are there`, typos like `how many culm have?` all work) |
 | `pivot total amount by region and product` | Cross-tab (`chart pivot ...` or `chart it` turns it into a native multi-series chart) |
 
 ### Time intelligence & statistics (one command each)
@@ -442,12 +443,12 @@ streamlit_app.py             entry point for Streamlit Community Cloud (phone/on
 .streamlit/config.toml       Streamlit theme & upload-limit config
 .github/workflows/           tests.yml (CI on every push) + build-exe.yml (Windows exe on tags)
 tests/
-  test_databutler.py         57 tests: cleaning, parsing, commands, joins, computed columns,
+  test_databutler.py         58 tests: cleaning, parsing, commands, joins, computed columns,
                              growth/forecast/correlation, fuzzy/near-duplicates, multi-series
                              charts, LLM front-end (mocked + local HTTP), folder watcher, big
                              mode, report workbook, UI smoke test + point & click, pasted help
                              lines, every help example executed, suggestions always runnable,
-                             date-part filters (pandas vs big mode)
+                             date-part filters (pandas vs big mode), typo-tolerant counts
 ```
 
 Run the tests:

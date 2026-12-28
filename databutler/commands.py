@@ -142,6 +142,7 @@ HELP_SECTIONS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
         ("round Sales to 2", "rounds a column in place"),
         ("convert Sales to number", ""),
         ("sort by sales desc", ""),
+        ("arrange it by date", "sort by date, oldest first (say 'newest first' for the opposite)"),
         ("filter region = Dhaka and sales > 1000", ""),
         ("pivot total sales by region and month", ""),
     )),
@@ -675,9 +676,83 @@ _RE_PIVOT = re.compile(
     re.I,
 )
 _RE_SORT = re.compile(
-    r"^(?:sort|order)(?:\s+(?:the\s+)?(?:rows?|data|table|values?|records?|everything))?(?:\s+by)?\s+(?P<rest>.+)$",
+    r"^(?:sort|order|arrange|organize|organise)\b"
+    r"(?:\s+(?:the\s+)?(?:rows?|data|table|values?|records?|everything|file|it|them|this|that))?"
+    r"(?:\s+by)?\s+(?P<rest>.+)$",
     re.I,
 )
+
+_SORT_DESC_WORDS = (
+    r"desc|descending|decreasing|reverse|newest\s+first|latest\s+first|recent\s+first|"
+    r"newest\s+to\s+oldest|latest\s+to\s+oldest|z\s+to\s+a|highest\s+first|high\s+to\s+low|"
+    r"largest\s+first|biggest\s+first|big\s+to\s+small"
+)
+_SORT_ASC_WORDS = (
+    r"asc|ascending|increasing|oldest\s+first|earliest\s+first|oldest\s+to\s+newest|"
+    r"earliest\s+to\s+latest|a\s+to\s+z|lowest\s+first|low\s+to\s+high|smallest\s+first|"
+    r"small\s+to\s+big|chronological|chronologically"
+)
+
+
+def _split_sort_piece(piece: str) -> tuple[str | None, str | None]:
+    """'sales desc' -> ('sales', 'desc'); 'newest first' -> (None, 'desc'); 'region' -> ('region', None)."""
+    p = piece.strip()
+    for words, direction in ((_SORT_DESC_WORDS, "desc"), (_SORT_ASC_WORDS, "asc")):
+        m = re.match(rf"^(?P<col>.+?)\s+(?:{words})$", p, re.I)
+        if m:
+            return m.group("col").strip(), direction
+        if re.fullmatch(words, p, re.I):
+            return None, direction
+    return p, None
+
+
+def _resolve_sort_column(df: pd.DataFrame, phrase: str) -> str:
+    """Resolve a sort column; words like 'date'/'time' mean the first date column when none is named that."""
+    p = phrase.strip()
+    try:
+        return resolve_column(df, p)
+    except (ColumnNotFound, AmbiguousColumn):
+        if p.casefold() in {"date", "dates", "datetime", "date time", "time", "timestamp", "day"}:
+            dcols = [str(c) for c in df.columns if column_kind(df[c]) in ("date", "datetime")]
+            if dcols:
+                return dcols[0]
+            raise AnalysisError(
+                "This table has no date column to sort by. Sort by one of: " + ", ".join(map(str, df.columns))
+            ) from None
+        raise
+
+
+def _parse_sort_step(t: str, df: pd.DataFrame, raw: str) -> Step | None:
+    m = _RE_SORT.match(t)
+    if not m:
+        return None
+    rest = m.group("rest").strip().rstrip(".")
+    terms: list[list[Any]] = []
+    dcols = [str(c) for c in df.columns if column_kind(df[c]) in ("date", "datetime")]
+    # 'sort descending by date' / 'arrange newest first by date' -> direction stated before 'by <column>'
+    lead_dir: str | None = None
+    for words, direction in ((_SORT_DESC_WORDS, "desc"), (_SORT_ASC_WORDS, "asc")):
+        ml = re.match(rf"^(?:{words})\s+by\s+(?P<rest2>.+)$", rest, re.I)
+        if ml:
+            lead_dir, rest = direction, ml.group("rest2").strip()
+            break
+    for piece in rest.split(","):
+        piece = piece.strip()
+        if not piece:
+            continue
+        col_phrase, direction = _split_sort_piece(piece)
+        if direction is None:
+            direction = lead_dir
+        if col_phrase is None or not col_phrase.strip():
+            if not dcols:
+                raise ParseError("Tell me which column to sort by, e.g. 'arrange by date' or 'sort by sales desc'.")
+            col = dcols[0]
+        else:
+            col = _resolve_sort_column(df, col_phrase)
+        terms.append([col, direction])
+    if not terms:
+        raise ParseError("Sort syntax: 'arrange by date', 'sort by sales desc' or 'sort by region, sales desc'.")
+    return Step("sort", {"terms": terms}, raw=raw)
 _RE_TOP_ROWS = re.compile(
     r"^(?P<w>top|first|highest|bottom|last|lowest)\s+(?P<n>\d+)\s+(?:rows?|records?|entries?)\s+by\s+(?P<col>.+?)"
     r"(?:\s+(?P<dir>asc|ascending|desc|descending))?$",
@@ -1122,26 +1197,9 @@ def _parse_core(t: str, df: pd.DataFrame, raw: str) -> Step:
         return Step("pivot", {"value": value, "agg": agg, "row": rows_term, "col": cols_term}, raw=raw)
 
     # ---------------- sort / top rows -----------------------------------------
-    m = _RE_SORT.match(t)
-    if m:
-        rest = m.group("rest").strip().rstrip(".")
-        terms: list[list[Any]] = []
-        for piece in rest.split(","):
-            piece = piece.strip()
-            if not piece:
-                continue
-            mt = re.match(r"^(?P<col>.+?)(?:\s+(?P<dir>asc|ascending|desc|descending))?$", piece, re.I)
-            if not mt:
-                continue
-            col = resolve_column(df, mt.group("col"))
-            d = mt.group("dir")
-            direction = None
-            if d:
-                direction = "asc" if d.casefold().startswith("asc") else "desc"
-            terms.append([col, direction])
-        if not terms:
-            raise ParseError("Sort syntax: 'sort by sales desc' or 'sort by region, sales desc'.")
-        return Step("sort", {"terms": terms}, raw=raw)
+    sort_step = _parse_sort_step(t, df, raw)
+    if sort_step is not None:
+        return sort_step
     m = _RE_TOP_ROWS.match(t)
     if m:
         col = resolve_column(df, m.group("col"))

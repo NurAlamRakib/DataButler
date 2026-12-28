@@ -197,7 +197,7 @@ Chart behaviour: several numeric series are never squeezed into an automatic pie
 | `rank by Total Amount` / `rank by Total Amount asc` | Adds a `Rank` column (descending / ascending) |
 | `round Total Amount to 2` | Rounds a column in place |
 | `convert order_date to date` | Force type: `number`, `date`, `text`, `boolean` |
-| `sort by Net desc` | Sort the working table |
+| `sort by Net desc` / `arrange it by date` | Sort the working table. `arrange`/`organize`/`order`/`sort` all work; `by date` picks your date column (oldest first); say `newest first`, `descending`, `reverse`, `oldest first` etc. for direction |
 | `filter region = Dhaka and payment status = Paid` | Keep only matching rows |
 | `undo` | Undo the last change (up to 12 steps) |
 
@@ -443,12 +443,13 @@ streamlit_app.py             entry point for Streamlit Community Cloud (phone/on
 .streamlit/config.toml       Streamlit theme & upload-limit config
 .github/workflows/           tests.yml (CI on every push) + build-exe.yml (Windows exe on tags)
 tests/
-  test_databutler.py         58 tests: cleaning, parsing, commands, joins, computed columns,
+  test_databutler.py         59 tests: cleaning, parsing, commands, joins, computed columns,
                              growth/forecast/correlation, fuzzy/near-duplicates, multi-series
                              charts, LLM front-end (mocked + local HTTP), folder watcher, big
                              mode, report workbook, UI smoke test + point & click, pasted help
                              lines, every help example executed, suggestions always runnable,
-                             date-part filters (pandas vs big mode), typo-tolerant counts
+                             date-part filters (pandas vs big mode), typo-tolerant counts,
+                             natural sort phrases ('arrange it by date', 'newest first')
 ```
 
 Run the tests:

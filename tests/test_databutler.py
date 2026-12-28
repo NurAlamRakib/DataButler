@@ -1412,6 +1412,11 @@ def test_streamlit_ui_smoke(monkeypatch):
     at.chat_input[0].set_value("how many culm have?").run()
     assert not at.exception
     assert any("Column count" in m.label and m.value == "9" for m in at.metric)   # 8 cleaned columns + Net
+    err_count = len(at.error)
+    at.chat_input[0].set_value("arrange it by date").run()
+    assert not at.exception
+    assert len(at.error) == err_count
+    assert any("Sorted by Order Date ascending" in m.value for m in at.markdown)
     assert len(at.get("download_button")) == 1
 
     # pasting a whole help line (command + description) must work - not fail as a filter/column error
@@ -1609,6 +1614,61 @@ def test_how_many_columns_and_typo_tolerant_counts(tmp_path):
     r = sb.execute("how many culm have?")[0]
     assert r.kind == "scalar" and r.title == "Column count" and r.value == 4.0
     assert "4 columns" in r.message and "6 rows" in r.message
+
+
+def test_arrange_and_sort_phrases_with_date_alias(tmp_path):
+    src = _single_month_export(tmp_path)
+    asc_phrases = [
+        "arrange it by date", "arrange by date", "sort by date", "sort it by date",
+        "organize data by date", "organise it by date", "order by date", "arrange data by date",
+        "sort by date asc", "arrange by date oldest first", "arrange it by date oldest to newest",
+        "arrange it chronologically", "sort ascending by date",
+    ]
+    for text in asc_phrases:
+        s = DataSession(src, output_dir=tmp_path, relative_base=tmp_path)
+        r = s.execute(text)[0]
+        assert r.title == "Sorted by measured_utc ascending", text
+        assert s.df["measured_utc"].is_monotonic_increasing, text
+        assert s.df["measured_utc"].iloc[0] == pd.Timestamp("2026-12-06 13:12:40"), text
+
+    desc_phrases = [
+        "arrange it by date newest first", "arrange by date newest to oldest", "sort by date desc",
+        "arrange by date reverse", "arrange it latest first", "sort descending by date",
+        "arrange descending by date", "order by date descending",
+    ]
+    for text in desc_phrases:
+        s = DataSession(src, output_dir=tmp_path, relative_base=tmp_path)
+        r = s.execute(text)[0]
+        assert r.title == "Sorted by measured_utc descending", text
+        assert s.df["measured_utc"].is_monotonic_decreasing, text
+        assert s.df["measured_utc"].iloc[0] == pd.Timestamp("2026-12-28 16:45:00"), text
+
+    # sorting a real column keeps the existing defaults (numbers: biggest first when no direction)
+    s = DataSession(src, output_dir=tmp_path, relative_base=tmp_path)
+    s.execute("sort by mean_runtime_ms")
+    assert s.df["mean_runtime_ms"].is_monotonic_decreasing
+    s = DataSession(src, output_dir=tmp_path, relative_base=tmp_path)
+    s.execute("sort by mean_runtime_ms asc")
+    assert s.df["mean_runtime_ms"].is_monotonic_increasing
+
+    # a file without dates explains what to do instead of a confusing column error
+    plain = tmp_path / "no_dates.csv"
+    plain.write_text("Name,Score\nA,1\nB,3\n", encoding="utf-8")
+    sp = DataSession(plain, output_dir=tmp_path, relative_base=tmp_path)
+    with pytest.raises(ParseError) as excinfo:
+        sp.execute("arrange it by date")
+    assert "no date column" in str(excinfo.value).lower()
+    assert "couldn't find a column matching" not in str(excinfo.value).lower()
+
+    # big-file SQL mode sorts the same way
+    big_out = tmp_path / "big_sort"; big_out.mkdir()
+    sb = DataSession(src, force_big=True, output_dir=big_out, relative_base=tmp_path)
+    r = sb.execute("arrange it by date newest first")[0]
+    assert "measured_utc descending" in r.title
+    assert r.df["measured_utc"].is_monotonic_decreasing
+    r = sb.execute("arrange it by date")[0]
+    assert "measured_utc ascending" in r.title
+    assert r.df["measured_utc"].is_monotonic_increasing
 
 
 def test_suggestions_always_execute_and_single_month_uses_week(tmp_path):

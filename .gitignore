@@ -9,3 +9,4 @@ dist/
 *.csv
 !examples/sample_messy_sales.xlsx
 !examples/sample_messy_orders.csv
+!examples/sample_product_costs.csv

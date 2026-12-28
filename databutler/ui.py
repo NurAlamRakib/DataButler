@@ -34,6 +34,15 @@ APP_CSS = """
     .db-hero {font-size: 2.6rem; font-weight: 800; color: #1F3864; margin-bottom: 0.1rem;}
     .db-sub {font-size: 1.1rem; color: #555; margin-bottom: 1.2rem;}
     div[data-testid="stMetric"] {background: #F4F8FD; border: 1px solid #DCE7F5; border-radius: 10px; padding: 10px 14px;}
+    /* phone-friendly layout: cards and suggestion buttons wrap instead of squeezing */
+    @media (max-width: 700px) {
+        .block-container {padding-top: 1rem; padding-left: 0.8rem; padding-right: 0.8rem;}
+        .db-hero {font-size: 2rem;}
+        .db-sub {font-size: 1rem;}
+        div[data-testid="stHorizontalBlock"] {flex-wrap: wrap !important; gap: 0.5rem !important;}
+        div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] {min-width: 45% !important; flex: 1 1 45% !important; width: auto !important;}
+        div[data-testid="stMetric"] {padding: 8px 10px;}
+    }
 </style>
 """
 
@@ -49,6 +58,7 @@ def _init_state() -> None:
     st.session_state.setdefault("file_ident", None)
     st.session_state.setdefault("display_name", None)
     st.session_state.setdefault("report_cache", None)
+    st.session_state.setdefault("extra_files", [])
 
 
 def _load_session(path: Path, *, ident: str, display_name: str, sheet: str | None = None) -> None:
@@ -59,6 +69,15 @@ def _load_session(path: Path, *, ident: str, display_name: str, sheet: str | Non
     st.session_state.display_name = display_name
     st.session_state.messages = []
     st.session_state.report_cache = None
+    # other data files sitting next to the main file can be joined with: "join with <name> on <key>"
+    try:
+        extras = [
+            p.name for p in sorted(path.parent.iterdir())
+            if p.is_file() and p.resolve() != path.resolve() and p.suffix.lower().lstrip(".") in UPLOAD_TYPES
+        ]
+    except Exception:
+        extras = []
+    st.session_state.extra_files = extras
     st.session_state.serial = int(st.session_state.get("serial", 0)) + 1
 
 
@@ -215,11 +234,7 @@ def _suggestions(df: pd.DataFrame) -> list[str]:
         out.append(f"{lead}{n} by {c_group}")
         if dates:
             out.append(f"chart {lead}{n} by month")
-            try:
-                year = int(pd.to_datetime(df[dates[0]]).dt.year.max())
-                out.append(f"{lead}{n} by {c_top} where {dates[0]} >= {year}-01-01")
-            except Exception:
-                out.append(f"{lead}{n} by {c_top}")
+            out.append(f"growth of {lead}{n} by month")
         else:
             out.append(f"chart {lead}{n} by {c_group}")
         out.append(f"top 5 {c_top} by {n}")
@@ -244,20 +259,34 @@ def _sidebar() -> None:
         st.markdown("## DataButler")
         st.caption("One command to clean messy data and answer questions.")
         uploaded = st.file_uploader(
-            "Upload your file", type=UPLOAD_TYPES, key=f"uploader_{st.session_state.serial}",
-            help="Excel (.xlsx/.xls), CSV/TSV, JSON or Parquet. Multi-sheet workbooks are cleaned sheet by sheet.",
+            "Upload your file(s)", type=UPLOAD_TYPES, accept_multiple_files=True, key=f"uploader_{st.session_state.serial}",
+            help="Excel (.xlsx/.xls), CSV/TSV, JSON or Parquet. The first file is the main table; add more files here if you "
+                 "want to join them (e.g. 'join with prices.csv on Product ID'). Multi-sheet workbooks are cleaned sheet by sheet.",
         )
-        if uploaded is not None:
-            data = uploaded.getvalue()
-            ident = hashlib.sha1(data).hexdigest() + ":" + uploaded.name
-            if st.session_state.get("file_ident") != ident:
-                tmpdir = Path(tempfile.gettempdir()) / "databutler_ui"
-                tmpdir.mkdir(parents=True, exist_ok=True)
-                safe = re.sub(r"[^\w.\-]+", "_", uploaded.name) or "upload"
-                path = tmpdir / f"{uuid.uuid4().hex[:8]}_{safe}"
-                path.write_bytes(data)
+        if uploaded:
+            files = uploaded if isinstance(uploaded, list) else [uploaded]
+            files = [f for f in files if f is not None]
+            h = hashlib.sha1()
+            for f in files:
+                h.update(f.name.encode("utf-8", "replace"))
+                h.update(f.getvalue())
+            ident = h.hexdigest()
+            if files and st.session_state.get("file_ident") != ident:
+                folder = Path(tempfile.gettempdir()) / "databutler_ui" / uuid.uuid4().hex[:8]
+                folder.mkdir(parents=True, exist_ok=True)
+                main_path: Path | None = None
+                for f in files:
+                    safe = re.sub(r"[^\w.\-]+", "_", Path(f.name).name) or "upload.csv"
+                    target = folder / safe
+                    k = 2
+                    while target.exists():
+                        target = folder / f"{Path(safe).stem}_{k}{Path(safe).suffix}"
+                        k += 1
+                    target.write_bytes(f.getvalue())
+                    if main_path is None:
+                        main_path = target
                 try:
-                    _load_session(path, ident=ident, display_name=uploaded.name)
+                    _load_session(main_path, ident=ident, display_name=files[0].name)
                 except (IngestError, Exception) as exc:
                     st.error(f"Could not read that file: {exc}")
 
@@ -270,6 +299,9 @@ def _sidebar() -> None:
 
         session: DataSession | None = st.session_state.get("session")
         if session is not None:
+            extra = [n for n in (st.session_state.get("extra_files") or []) if n not in {"sample_messy_sales.xlsx"}]
+            if extra and session.big is False:
+                st.caption("Also available to join: " + ", ".join(extra[:4]) + "   (e.g. `join with " + extra[0] + " on <column>`)")
             if len(session.sheet_names) > 1:
                 opts = session.sheet_names
                 idx = opts.index(session.active_name) if session.active_name in opts else 0
@@ -292,8 +324,9 @@ def _sidebar() -> None:
             except Exception as exc:
                 st.warning(f"Report could not be built yet: {exc}")
             if st.button("Start over (clear this file)", key="btn_reset", width="stretch"):
-                for k in ("session", "file_ident", "display_name", "report_cache"):
+                for k in ("session", "file_ident", "display_name", "report_cache", "extra_files"):
                     st.session_state[k] = None
+                st.session_state.extra_files = []
                 st.session_state.messages = []
                 st.session_state.serial = int(st.session_state.get("serial", 0)) + 1
                 st.rerun()
@@ -313,10 +346,11 @@ def _welcome() -> None:
         unsafe_allow_html=True,
     )
     c1, c2, c3 = st.columns(3)
-    c1.markdown("**1. Upload**\n\nExcel, CSV or TSV. Multiple sheets and big files are fine.")
-    c2.markdown("**2. Type a command**\n\n`total amount by region`  \n`chart total amount by month`  \n`remove duplicates; fill missing in Units with median`")
+    c1.markdown("**1. Upload**\n\nExcel, CSV or TSV. Multiple sheets and big files are fine. Add lookup files to join them.")
+    c2.markdown("**2. Type a command**\n\n`total amount by region`  \n`chart total amount by month`  \n`growth of total amount by month`  \n`join with product_costs.csv on Product ID`")
     c3.markdown("**3. Download the report**\n\nOne Excel workbook: summary, cleaned data, working data, answers and native charts.")
-    st.info("Use the sidebar to upload your file, or click **Load demo file** to try a deliberately messy sales workbook.")
+    st.info("Use the sidebar to upload your file(s), or click **Load demo file** to try a deliberately messy sales workbook. "
+            "On a phone, open this page in your browser and choose **Add to Home screen** to use it like an app.")
 
 
 def _cleaning_card(session: DataSession, display_name: str) -> None:
@@ -394,4 +428,5 @@ def main() -> None:
     _chat(session)
 
 
-main()
+if __name__ == "__main__":
+    main()

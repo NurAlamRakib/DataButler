@@ -262,8 +262,24 @@ def build_csv() -> Path:
     return out
 
 
+def build_lookup_csv() -> Path:
+    """A small second table used by the join / lookup demo command."""
+    out = HERE / "sample_product_costs.csv"
+    with open(out, "w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["Product", "Category", "Unit Cost (BDT)", "Supplier"])
+        w.writerow(["Widget A", "Hardware", 280, "GlobalTech Ltd"])
+        w.writerow(["Gadget B", "Hardware", 760, "GlobalTech Ltd"])
+        w.writerow(["Service C", "Services", 1600, "FieldPro BD"])
+        w.writerow(["Premium Plan", "Subscription", 3000, "CloudSuite"])
+        w.writerow(["Basic Plan", "Subscription", 450, "CloudSuite"])
+    return out
+
+
 if __name__ == "__main__":
     xlsx = build_workbook()
     csv_path = build_csv()
+    lookup_path = build_lookup_csv()
     print("Wrote", xlsx)
     print("Wrote", csv_path)
+    print("Wrote", lookup_path)

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Any, Iterable
 
 import numpy as np
@@ -727,3 +728,208 @@ def pie_reduce(table: pd.DataFrame, x: str, y: str, max_slices: int = 8) -> pd.D
     other = {x: "Other", y: rest[y].sum()}
     extra = pd.DataFrame([other])
     return pd.concat([head, extra], ignore_index=True)
+
+
+# ---------------------------------------------------------------------------
+# Time intelligence: growth, running totals, shares, forecasts
+# ---------------------------------------------------------------------------
+
+_GROUP_PART = {"Year": "year", "Month": "month", "Quarter": "quarter", "Week": "week", "Day": "day"}
+
+
+def period_of_group(group_name: str) -> str | None:
+    """'Month (Order Date)' -> 'month'. Returns None for non-period or unsupported groups."""
+    m = _PART_LABEL_RE.match(str(group_name))
+    if not m:
+        return None
+    return _GROUP_PART.get(m.group(1))
+
+
+def _period_keys_to_ts(keys: pd.Series, part: str) -> pd.Series:
+    """Convert period labels (2024-01, 2024-Q1, 2024-W05, 2024-01-05, 2024) to timestamps."""
+
+    def conv(k: Any) -> Any:
+        if k is None:
+            return pd.NaT
+        s = str(k).strip()
+        try:
+            if part == "month":
+                return pd.Timestamp(s + "-01") if re.fullmatch(r"\d{4}-\d{2}", s) else pd.NaT
+            if part == "quarter":
+                m = re.fullmatch(r"(\d{4})-Q([1-4])", s)
+                if not m:
+                    return pd.NaT
+                return pd.Timestamp(year=int(m.group(1)), month=3 * (int(m.group(2)) - 1) + 1, day=1)
+            if part == "year":
+                return pd.Timestamp(year=int(s), month=1, day=1) if re.fullmatch(r"\d{4}", s) else pd.NaT
+            if part == "day":
+                return pd.Timestamp(s)
+            if part == "week":
+                m = re.fullmatch(r"(\d{4})-W(\d{1,2})", s)
+                if not m:
+                    return pd.NaT
+                return pd.Timestamp(date.fromisocalendar(int(m.group(1)), int(m.group(2)), 1))
+        except Exception:
+            return pd.NaT
+        return pd.NaT
+
+    return keys.map(conv)
+
+
+def _ts_to_period(ts: pd.Timestamp, part: str) -> str:
+    if part == "month":
+        return ts.strftime("%Y-%m")
+    if part == "quarter":
+        return f"{ts.year}-Q{(ts.month - 1) // 3 + 1}"
+    if part == "year":
+        return f"{ts.year:04d}"
+    if part == "day":
+        return ts.strftime("%Y-%m-%d")
+    if part == "week":
+        iso = ts.isocalendar()
+        return f"{int(iso[0]):04d}-W{int(iso[1]):02d}"
+    raise AnalysisError(f"Unsupported period '{part}'.")
+
+
+def _add_periods(ts: pd.Timestamp, part: str, k: int) -> pd.Timestamp:
+    if part == "month":
+        return ts + pd.DateOffset(months=k)
+    if part == "quarter":
+        return ts + pd.DateOffset(months=3 * k)
+    if part == "year":
+        return ts + pd.DateOffset(years=k)
+    if part == "week":
+        return ts + pd.Timedelta(weeks=k)
+    if part == "day":
+        return ts + pd.Timedelta(days=k)
+    raise AnalysisError(f"Unsupported period '{part}'.")
+
+
+def _previous_period(ts: pd.Timestamp, part: str, mode: str) -> pd.Timestamp:
+    if mode == "yoy":
+        return ts - (pd.Timedelta(weeks=52) if part == "week" else pd.DateOffset(years=1))
+    return _add_periods(ts, part, -1)
+
+
+def growth_table(table: pd.DataFrame, part: str, mode: str = "pop") -> pd.DataFrame:
+    """Add ``Previous`` and ``Growth (%)`` columns to a period-by-period summary table.
+
+    ``mode='pop'`` compares each period with the previous one (month-over-month for months);
+    ``mode='yoy'`` compares with the same period one year earlier.
+    """
+    if table is None or len(table) < 2:
+        raise AnalysisError("Growth needs at least two periods of data.")
+    gcol, vcol = table.columns[0], table.columns[1]
+    ts = _period_keys_to_ts(table[gcol], part)
+    vals = pd.to_numeric(table[vcol], errors="coerce").astype("float64")
+    lookup: dict[Any, float] = {}
+    for t, v in zip(ts, vals):
+        if pd.notna(t) and pd.notna(v):
+            lookup[pd.Timestamp(t)] = float(v)
+    prev: list[float] = []
+    for t in ts:
+        if pd.isna(t):
+            prev.append(np.nan)
+            continue
+        pv = lookup.get(pd.Timestamp(_previous_period(pd.Timestamp(t), part, mode)))
+        prev.append(np.nan if pv is None else float(pv))
+    prev_s = pd.Series(prev, dtype="float64", index=table.index)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        g = np.where(prev_s.notna() & (prev_s != 0), (vals.to_numpy(dtype=float) / prev_s.to_numpy(dtype=float) - 1.0) * 100.0, np.nan)
+    out = table.copy()
+    out["Previous"] = prev_s.to_numpy()
+    out["Growth (%)"] = np.round(g, 2)
+    return out
+
+
+def running_total_table(table: pd.DataFrame) -> pd.DataFrame:
+    """Add a ``Running Total`` column (cumulative sum in the table's row order)."""
+    if table is None or len(table) == 0:
+        raise AnalysisError("There is no data to accumulate.")
+    out = table.copy()
+    vcol = out.columns[1]
+    out["Running Total"] = pd.to_numeric(out[vcol], errors="coerce").cumsum()
+    return out
+
+
+def share_of_table(table: pd.DataFrame) -> pd.DataFrame:
+    """Add a ``Share (%)`` column to a (group, value) summary table."""
+    if table is None or len(table) == 0:
+        raise AnalysisError("There is no data to calculate shares for.")
+    out = table.copy()
+    vcol = out.columns[1]
+    vals = pd.to_numeric(out[vcol], errors="coerce").astype("float64")
+    total = float(vals.sum())
+    out["Share (%)"] = np.round(vals / total * 100.0, 2) if total else np.nan
+    return out
+
+
+def forecast_table(table: pd.DataFrame, part: str, horizon: int = 3) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Linear-trend forecast of a period summary table.
+
+    Returns (table with group column + Actual + Forecast, info dict). Historical rows carry
+    the fitted trend line, future rows carry the forecast.
+    """
+    if table is None or len(table) < 2:
+        raise AnalysisError("Forecast needs at least two periods of data.")
+    horizon = int(horizon)
+    if not 1 <= horizon <= 60:
+        raise AnalysisError("Forecast horizon must be between 1 and 60 periods.")
+    gcol, vcol = table.columns[0], table.columns[1]
+    frame = pd.DataFrame({
+        "label": table[gcol].astype(object),
+        "ts": _period_keys_to_ts(table[gcol], part).to_numpy(),
+        "val": pd.to_numeric(table[vcol], errors="coerce").to_numpy(dtype="float64"),
+    })
+    frame = frame[frame["ts"].notna() & frame["val"].notna()].sort_values("ts", kind="mergesort").reset_index(drop=True)
+    n = len(frame)
+    if n < 2:
+        raise AnalysisError("Forecast needs at least two periods with readable dates and values.")
+    x = np.arange(n, dtype=float)
+    y = frame["val"].to_numpy(dtype=float)
+    if np.allclose(y, y[0]):
+        slope, intercept = 0.0, float(y[0])
+    else:
+        slope, intercept = np.polyfit(x, y, 1)
+    fitted = intercept + slope * x
+    ss_res = float(np.sum((y - fitted) ** 2))
+    ss_tot = float(np.sum((y - y.mean()) ** 2))
+    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 1.0
+    rows: list[dict[str, Any]] = []
+    for i in range(n):
+        rows.append({gcol: str(frame["label"].iloc[i]), "Actual": float(y[i]), "Forecast": float(fitted[i])})
+    last_ts = pd.Timestamp(frame["ts"].iloc[-1])
+    future: list[tuple[str, float]] = []
+    for k in range(1, horizon + 1):
+        label = _ts_to_period(_add_periods(last_ts, part, k), part)
+        pred = float(intercept + slope * (n - 1 + k))
+        rows.append({gcol: label, "Actual": np.nan, "Forecast": pred})
+        future.append((label, pred))
+    info = {
+        "slope": float(slope), "intercept": float(intercept), "r2": float(r2), "n": n, "horizon": horizon,
+        "future": future, "part": part, "last_label": str(frame["label"].iloc[-1]),
+    }
+    return pd.DataFrame(rows), info
+
+
+def normalize_join_key(s: pd.Series, mode: str | None = None) -> pd.Series:
+    """Normalise a join key for matching: numeric when both sides are numbers, else trimmed case-folded text."""
+    if mode is None:
+        is_num = bool(pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s))
+    else:
+        is_num = mode == "num"
+    if is_num:
+        return pd.to_numeric(s, errors="coerce").astype("float64")
+    if pd.api.types.is_datetime64_any_dtype(s):
+        return s.dt.strftime("%Y-%m-%d").astype("string")
+    return s.astype("string").str.strip().str.casefold()
+
+
+def correlation_label(r: float) -> str:
+    """Plain-English description of a Pearson correlation coefficient."""
+    a = abs(float(r))
+    if a < 0.1:
+        return "no real relationship"
+    strength = "weak" if a < 0.3 else ("moderate" if a < 0.5 else ("strong" if a < 0.7 else "very strong"))
+    direction = "positive" if r > 0 else "negative"
+    return f"{strength} {direction} relationship"

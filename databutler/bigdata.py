@@ -65,6 +65,21 @@ def _num_lit(x: float) -> str:
     return repr(float(x))
 
 
+def _fetch_one(con: duckdb.DuckDBPyConnection, sql: str):
+    """Run a query, fully drain the result and return the first row.
+
+    DuckDB connections refuse other work (e.g. ``register``) while a previous result
+    handle is still open, so every one-row lookup goes through this helper.
+    """
+    cur = con.execute(sql)
+    rows = cur.fetchall()
+    try:
+        cur.fetchall()
+    except Exception:
+        pass
+    return rows[0] if rows else None
+
+
 # ---------------------------------------------------------------------------
 # Chunked CSV cleaning
 # ---------------------------------------------------------------------------
@@ -302,7 +317,7 @@ def clean_big_csv(path: str | Path, output_dir: str | Path, *, chunk_rows: int |
         con = duckdb.connect()
         glob = str(tmpdir / "part_*.parquet").replace("'", "''")
         con.execute(f"CREATE TABLE cleaned_big AS SELECT DISTINCT * FROM read_parquet('{glob}')")
-        rows_after = int(con.execute("SELECT COUNT(*) FROM cleaned_big").fetchone()[0])
+        rows_after = int(_fetch_one(con, "SELECT COUNT(*) FROM cleaned_big")[0])
         duplicates_removed = max(rows_in_parts - rows_after, 0)
         csv_sql = str(cleaned_csv).replace("'", "''")
         con.execute(f"COPY cleaned_big TO '{csv_sql}' (HEADER, DELIMITER ',')")
@@ -314,7 +329,7 @@ def clean_big_csv(path: str | Path, output_dir: str | Path, *, chunk_rows: int |
     n_cols = len(cols)
     if n_cols:
         count_expr = " + ".join(f"COUNT({qi(c)})" for c in cols)
-        non_null = int(con.execute(f"SELECT {count_expr} FROM cleaned_big").fetchone()[0])
+        non_null = int(_fetch_one(con, f"SELECT {count_expr} FROM cleaned_big")[0])
         missing_after = rows_after * n_cols - non_null
     else:
         missing_after = 0
@@ -666,7 +681,7 @@ class BigEngine:
 
     # ------------------------------------------------------------ utilities
     def count(self, view: str | None = None) -> int:
-        return int(self.con.execute(f"SELECT COUNT(*) FROM {view or self.current}").fetchone()[0])
+        return int(_fetch_one(self.con, f"SELECT COUNT(*) FROM {view or self.current}")[0])
 
     def query(self, sql: str) -> pd.DataFrame:
         return self.con.execute(sql).df()
@@ -696,11 +711,11 @@ class BigEngine:
         if not groups:
             rows = []
             if not values:
-                n = int(self.con.execute(f"SELECT COUNT(*) FROM {cur}{where}").fetchone()[0])
+                n = int(_fetch_one(self.con, f"SELECT COUNT(*) FROM {cur}{where}")[0])
                 rows.append({"Metric": "Row count", "Value": float(n)})
             else:
                 for v in values:
-                    val = self.con.execute(f"SELECT {_agg_sql(agg, qi(v))} FROM {cur}{where}").fetchone()[0]
+                    val = _fetch_one(self.con, f"SELECT {_agg_sql(agg, qi(v))} FROM {cur}{where}")[0]
                     rows.append({"Metric": agg_column_name(agg, v), "Value": None if val is None else float(val)})
             return pd.DataFrame(rows), filter_desc
 
@@ -765,7 +780,7 @@ class BigEngine:
     def histogram(self, col: str, bins: int = 10) -> pd.DataFrame:
         cur = self._cur()
         q = qi(col)
-        stats = self.con.execute(f"SELECT MIN({q}), MAX({q}), COUNT(DISTINCT {q}) FROM {cur} WHERE {q} IS NOT NULL").fetchone()
+        stats = _fetch_one(self.con, f"SELECT MIN({q}), MAX({q}), COUNT(DISTINCT {q}) FROM {cur} WHERE {q} IS NOT NULL")
         mn, mx, nd = stats
         if mn is None or mx is None:
             raise AnalysisError(f"Column '{col}' has no numeric values to plot.")
@@ -916,7 +931,7 @@ class BigEngine:
         missing_counts = {}
         for c in targets:
             q = qi(c)
-            missing_counts[c] = int(self.con.execute(f"SELECT COUNT(*) - COUNT({q}) FROM {cur}").fetchone()[0])
+            missing_counts[c] = int(_fetch_one(self.con, f"SELECT COUNT(*) - COUNT({q}) FROM {cur}")[0])
         replace_items: list[str] = []
         for c in targets:
             n_miss = missing_counts[c]
@@ -975,7 +990,7 @@ class BigEngine:
             kind = column_kind(schema[c])
             q = qi(c)
             if kind == "number" and old_num is not None:
-                n = int(self.con.execute(f"SELECT COUNT(*) FROM {cur} WHERE {q} = {_num_lit(old_num)}").fetchone()[0])
+                n = int(_fetch_one(self.con, f"SELECT COUNT(*) FROM {cur} WHERE {q} = {_num_lit(old_num)}")[0])
                 if n:
                     repl = "NULL" if new_num is None else _num_lit(new_num)
                     items.append(f"CASE WHEN {q} = {_num_lit(old_num)} THEN {repl} ELSE {q} END AS {q}")
@@ -987,7 +1002,7 @@ class BigEngine:
             new_s = new or ""
             expr = f"CASE WHEN {q} IS NULL THEN NULL ELSE NULLIF(TRIM(replace({q}, {ql(old)}, {ql(new_s)})), '') END"
             cond = f"{q} IS NOT NULL AND TRIM(replace({q}, {ql(old)}, {ql(new_s)})) IS DISTINCT FROM TRIM({q})"
-            n = int(self.con.execute(f"SELECT COUNT(*) FROM {cur} WHERE {cond}").fetchone()[0])
+            n = int(_fetch_one(self.con, f"SELECT COUNT(*) FROM {cur} WHERE {cond}")[0])
             if n:
                 items.append(f"{expr} AS {q}")
                 total += n
@@ -1053,11 +1068,11 @@ class BigEngine:
     def convert(self, col: str, to: str) -> tuple[str, str]:
         cur = self._cur()
         q = qi(col)
-        before = self.con.execute(f"SELECT COUNT({q}) FROM {cur}").fetchone()[0] or 0
+        before = _fetch_one(self.con, f"SELECT COUNT({q}) FROM {cur}")[0] or 0
         if to == "number":
             expr = f"TRY_CAST(NULLIF(TRIM(regexp_replace(CAST({q} AS VARCHAR), '[^0-9eE+\\-.]', '', 'g')), '') AS DOUBLE)"
             new_view = self.new_view(f"SELECT * REPLACE ({expr} AS {q}) FROM {cur}")
-            good = int(self.con.execute(f"SELECT COUNT({q}) FROM {new_view}").fetchone()[0] or 0)
+            good = int(_fetch_one(self.con, f"SELECT COUNT({q}) FROM {new_view}")[0] or 0)
             bad = int(before) - good
             if good == 0:
                 raise AnalysisError(f"None of the values in '{col}' could be read as numbers.")
@@ -1065,7 +1080,7 @@ class BigEngine:
         elif to in ("date", "datetime"):
             expr = f"TRY_CAST({q} AS TIMESTAMP)" if to == "datetime" else f"TRY_CAST(TRY_CAST({q} AS TIMESTAMP) AS DATE)"
             new_view = self.new_view(f"SELECT * REPLACE ({expr} AS {q}) FROM {cur}")
-            good = int(self.con.execute(f"SELECT COUNT({q}) FROM {new_view}").fetchone()[0] or 0)
+            good = int(_fetch_one(self.con, f"SELECT COUNT({q}) FROM {new_view}")[0] or 0)
             bad = int(before) - good
             if good == 0:
                 raise AnalysisError(f"None of the values in '{col}' could be read as dates (ISO format YYYY-MM-DD is understood best).")
@@ -1101,3 +1116,116 @@ class BigEngine:
         if rname in df.columns:
             df[rname] = df[rname].map(lambda v: "(blank)" if (v is None or (isinstance(v, float) and np.isnan(v))) else v)
         return df
+
+    # ------------------------------------------------------------ lookups & calculated columns
+    def join(self, right_df: pd.DataFrame, keys: list[str], add_cols: list[str], how: str,
+             key_modes: list[str]) -> tuple[str, int, int]:
+        """LEFT / INNER / FULL join with another (already cleaned) table."""
+        from .analyze import normalize_join_key
+
+        cur = self._cur()
+        n = getattr(self, "_lookup_seq", 0) + 1
+        self._lookup_seq = n
+        rname = f"lookup_{n}"
+        right = right_df.copy().reset_index(drop=True)
+        key_cols: list[str] = []
+        for i, k in enumerate(keys):
+            tmp = f"__key_{i}"
+            right[tmp] = normalize_join_key(right[k], key_modes[i]).astype(object).to_numpy()
+            key_cols.append(tmp)
+        dup_keys = int(right.duplicated(subset=key_cols, keep="first").sum())
+        right = right.drop_duplicates(subset=key_cols, keep="first").reset_index(drop=True)
+        keep = key_cols + list(dict.fromkeys(list(add_cols) + (list(keys) if how == "outer" else [])))
+        tbl = right[keep]
+        self.con.register(rname, tbl)
+        self._lookups = getattr(self, "_lookups", [])
+        self._lookups.append(tbl)
+        on_parts = []
+        for i, k in enumerate(keys):
+            if key_modes[i] == "num":
+                lexpr = f"CAST(l.{qi(k)} AS DOUBLE)"
+            else:
+                lexpr = f"lower(trim(CAST(l.{qi(k)} AS VARCHAR)))"
+            on_parts.append(f"{lexpr} = r.{qi(key_cols[i])}")
+        on_sql = " AND ".join(on_parts)
+        matched = int(_fetch_one(self.con, f"SELECT COUNT(*) FROM {cur} l WHERE EXISTS (SELECT 1 FROM {rname} r WHERE {on_sql})")[0])
+        if how == "inner":
+            sel = "l.*" + ("" if not add_cols else ", " + ", ".join(f"r.{qi(c)}" for c in add_cols))
+            sql = f"SELECT {sel} FROM {cur} l INNER JOIN {rname} r ON {on_sql}"
+        elif how == "outer":
+            parts = []
+            for c in [str(c) for c in self.schema.columns]:
+                if c in keys:
+                    parts.append(f"COALESCE(l.{qi(c)}, r.{qi(c)}) AS {qi(c)}")
+                else:
+                    parts.append(f"l.{qi(c)}")
+            parts += [f"r.{qi(c)}" for c in add_cols]
+            sql = f"SELECT {', '.join(parts)} FROM {cur} l FULL OUTER JOIN {rname} r ON {on_sql}"
+        else:
+            sel = "l.*" + ("" if not add_cols else ", " + ", ".join(f"r.{qi(c)}" for c in add_cols))
+            sql = f"SELECT {sel} FROM {cur} l LEFT JOIN {rname} r ON {on_sql}"
+        return self.new_view(sql), matched, dup_keys
+
+    def add_case(self, name: str, cond_text: str, then_spec: tuple[str, Any], else_spec: tuple[str, Any] | None) -> tuple[str, int]:
+        where, _descs = cond_sql(self.schema, cond_text)
+
+        def lit(spec: tuple[str, Any] | None) -> str:
+            if spec is None:
+                return "NULL"
+            kind, v = spec
+            if kind == "num":
+                return _num_lit(v)
+            return ql(v)
+
+        matched = int(_fetch_one(self.con, f"SELECT COUNT(*) FROM {self._cur()} WHERE {where}")[0])
+        expr = f"CASE WHEN {where} THEN {lit(then_spec)} ELSE {lit(else_spec)} END"
+        return self.new_view(f"SELECT *, {expr} AS {qi(name)} FROM {self._cur()}"), matched
+
+    def add_date_diff(self, name: str, start: str, end: str) -> str:
+        expr = f"(epoch(CAST({qi(end)} AS TIMESTAMP) - CAST({qi(start)} AS TIMESTAMP)) / 86400.0)"
+        return self.new_view(f"SELECT *, {expr} AS {qi(name)} FROM {self._cur()}")
+
+    def add_share(self, name: str, value: str, groups: list[tuple[str, Any, bool]]) -> str:
+        qv = qi(value)
+        if groups:
+            part = ", ".join(_temporal_sql(self.schema, g[0], g[2])[0] for g in groups)
+            win = f"SUM(CAST({qv} AS DOUBLE)) OVER (PARTITION BY {part})"
+        else:
+            win = f"SUM(CAST({qv} AS DOUBLE)) OVER ()"
+        expr = f"(CAST({qv} AS DOUBLE) * 100.0 / NULLIF({win}, 0))"
+        return self.new_view(f"SELECT *, {expr} AS {qi(name)} FROM {self._cur()}")
+
+    def add_running(self, name: str, value: str, order_col: str) -> str:
+        expr = (
+            f"SUM(CAST({qi(value)} AS DOUBLE)) OVER (ORDER BY {qi(order_col)} ASC NULLS LAST "
+            f"ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
+        )
+        return self.new_view(f"SELECT *, {expr} AS {qi(name)} FROM {self._cur()}")
+
+    def add_round(self, name: str, col: str, decimals: int) -> str:
+        return self.new_view(f"SELECT *, ROUND(CAST({qi(col)} AS DOUBLE), {int(decimals)}) AS {qi(name)} FROM {self._cur()}")
+
+    def add_rank(self, name: str, col: str, direction: str) -> str:
+        d = "ASC" if direction == "asc" else "DESC"
+        q = qi(col)
+        expr = f"CASE WHEN {q} IS NULL THEN NULL ELSE RANK() OVER (ORDER BY {q} {d} NULLS LAST) END"
+        return self.new_view(f"SELECT *, {expr} AS {qi(name)} FROM {self._cur()}")
+
+    def round_col(self, col: str, decimals: int) -> str:
+        q = qi(col)
+        return self.new_view(f"SELECT * REPLACE (ROUND(CAST({q} AS DOUBLE), {int(decimals)}) AS {q}) FROM {self._cur()}")
+
+    def correlation(self, x: str, y: str, filter_text: str | None = None) -> tuple[float | None, int, str | None]:
+        where = ""
+        fdesc = None
+        if filter_text:
+            w, descs = cond_sql(self.schema, filter_text)
+            where = f" WHERE {w}"
+            fdesc = " and ".join(descs)
+        qx, qy = qi(x), qi(y)
+        row = _fetch_one(
+            self.con,
+            f"SELECT corr(CAST({qy} AS DOUBLE), CAST({qx} AS DOUBLE)), "
+            f"COUNT(*) FILTER (WHERE {qx} IS NOT NULL AND {qy} IS NOT NULL) FROM {self._cur()}{where}",
+        )
+        return row[0], int(row[1] or 0), fdesc

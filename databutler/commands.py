@@ -26,8 +26,9 @@ import pandas as pd
 from . import analyze as an
 from .analyze import (
     AGG_LABEL, AmbiguousColumn, AnalysisError, ColumnNotFound, _COND_RE, agg_column_name, aggregate, apply_filter,
-    date_part_series, histogram, make_chart, parse_group_term, pie_reduce, pivot_summary, resolve_column,
-    scalar_table, sort_values,
+    correlation_label, date_part_series, forecast_table, growth_table, histogram, make_chart, normalize_join_key,
+    parse_conditions, parse_group_term, period_of_group, pie_reduce, pivot_summary, resolve_column,
+    running_total_table, scalar_table, share_of_table, sort_values,
 )
 from .clean import (
     CleanError, CleanReport, CleanedSheet, _build_insights, _parse_date_strings, clean_file, column_kind,
@@ -92,6 +93,19 @@ Things you can type (plain English, no special syntax needed):
     scatter sales vs profit
     chart it                     chart the previous result
 
+  TIME & STATISTICS
+    growth of total sales by month          month-over-month growth % (add "yoy" for year-over-year)
+    running total of sales by month         cumulative total over time
+    share of sales by region                each group's share of the total (%)
+    forecast sales by month for next 3 months   linear trend forecast
+    correlation units and sales             Pearson correlation between two numeric columns
+
+  LOOK UP / JOIN ANOTHER FILE OR SHEET
+    join with product_costs.xlsx on Product ID
+    join with prices.csv sheet Sheet1 on Product ID
+    join with Customers on Customer ID        (another sheet of the same workbook)
+    lookup Category, Unit Cost from product_costs.csv by Product ID
+
   ORGANISE / FIX
     remove duplicates            remove duplicates on Customer ID
     drop rows with missing values
@@ -103,6 +117,14 @@ Things you can type (plain English, no special syntax needed):
     split "Full Name" by space into First, Last
     merge First and Last into "Full Name" with space
     add column Profit = Sales - Cost
+    add column Segment = if Sales > 50000 then High else Low
+    add column Days = days between Order Date and Delivery Date
+    add column Share = percentage of Sales by Region
+    add column Cumulative = running total of Sales by Order Date
+    add column Rounded = round Sales to 0
+    add column Sales Rank = rank by Sales
+    rank by Sales                adds a Rank column (descending; "asc" for lowest first)
+    round Sales to 2             rounds a column in place
     convert Sales to number
     sort by sales desc
     filter region = Dhaka and sales > 1000
@@ -385,6 +407,135 @@ def _normalize_fill_how(raw: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Helpers for measures, literals, computed columns
+# ---------------------------------------------------------------------------
+
+def _parse_literal(raw: str) -> tuple[str, Any]:
+    """A value written by the user: ('num', float) or ('text', str)."""
+    s = _strip_quotes(str(raw).strip())
+    num = parse_number(s)
+    if num is not None:
+        return ("num", float(num))
+    return ("text", s)
+
+
+def _lit_display(spec: tuple[str, Any] | None) -> str:
+    if spec is None:
+        return "(blank)"
+    kind, v = spec
+    if kind == "num":
+        return fmt_num(v)
+    return str(v)
+
+
+def _parse_measure(df: pd.DataFrame, phrase: str) -> tuple[str, str]:
+    """Resolve a measure phrase ('total sales', 'average price', 'amount') to (column, agg).
+
+    The aggregation defaults to sum; a leading aggregation word ('average price') is honoured.
+    """
+    p = phrase.strip().strip("'\"")
+    p = re.sub(r"^(?:the\s+)", "", p, flags=re.I).strip()
+    try:
+        cols = _resolve_value_cols(df, p)
+    except AmbiguousColumn:
+        raise
+    except ColumnNotFound:
+        m = RE_AGG_VALS.match(p)
+        if not m:
+            raise
+        agg = _agg_from_word(m.group("agg"))
+        cols = _resolve_value_cols(df, m.group("vals"))
+    else:
+        agg = "sum"
+    if len(cols) != 1:
+        raise ParseError(f"'{phrase}' matches more than one column - this command works on a single numeric column.")
+    return cols[0], agg
+
+
+def _resolve_period_group(df: pd.DataFrame, group_phrase: str) -> tuple[str, pd.Series, bool, str]:
+    """Resolve 'month' / 'Order Date month' and return (name, series, True, part)."""
+    groups = _resolve_group_terms(df, group_phrase)
+    if len(groups) != 1:
+        raise ParseError("Use exactly one time period here, e.g. 'by month' or 'by Order Date month'.")
+    name, series, is_t = groups[0]
+    part = period_of_group(name) if is_t else None
+    if not part:
+        raise ParseError(
+            f"'{name}' is not a time period. Use month, quarter, year, week or day - e.g. 'by month'."
+        )
+    return name, series, True, part
+
+
+def _parse_add_expression(df: pd.DataFrame, name: str, expr: str, raw: str) -> Step:
+    """Parse the right-hand side of 'add column Name = ...'."""
+    e = expr.strip()
+
+    m = _RE_ADD_IF.match(e)
+    if m:
+        cond = m.group("cond").strip()
+        try:
+            parse_conditions(df, cond)   # validate now so the error points at the condition
+        except AnalysisError as exc:
+            raise ParseError(str(exc)) from exc
+        then_spec = _parse_literal(m.group("then"))
+        else_raw = m.group("else")
+        else_spec = _parse_literal(else_raw) if else_raw is not None else None
+        return Step("add_if", {"name": name, "cond": cond, "then": then_spec, "else": else_spec}, raw=raw)
+
+    m = _RE_DAYS_BETWEEN.match(e)
+    if m:
+        a = resolve_column(df, m.group("a"))
+        b = resolve_column(df, m.group("b"))
+        for c in (a, b):
+            if column_kind(df[c]) not in ("date", "datetime"):
+                raise ParseError(f"'{c}' is not a date column, so I can't calculate days between.")
+        return Step("add_date_diff", {"name": name, "start": a, "end": b}, raw=raw)
+
+    m = _RE_ADD_SHARE.match(e)
+    if m:
+        value, _agg = _parse_measure(df, m.group("val"))
+        grp_phrase = m.group("grp")
+        groups = _resolve_group_terms(df, grp_phrase) if grp_phrase else []
+        return Step("add_share", {"name": name, "value": value, "groups": groups}, raw=raw)
+
+    m = _RE_ADD_RUNNING.match(e)
+    if m:
+        value, _agg = _parse_measure(df, m.group("val"))
+        order_col = resolve_column(df, m.group("order"))
+        return Step("add_running", {"name": name, "value": value, "order_col": order_col}, raw=raw)
+
+    m = _RE_ROUND_EXPR.match(e)
+    if m:
+        col = resolve_column(df, m.group("col"))
+        return Step("add_round", {"name": name, "col": col, "decimals": int(m.group("n")) if m.group("n") is not None else 0}, raw=raw)
+
+    m = _RE_RANK_EXPR.match(e)
+    if m:
+        col = resolve_column(df, m.group("col"))
+        d = (m.group("dir") or "desc").casefold()
+        return Step("add_rank", {"name": name, "col": col, "dir": "asc" if d.startswith("asc") else "desc"}, raw=raw)
+
+    # plain arithmetic: <operand> <op> <operand>
+    me = re.match(r"^(?P<l>.+?)\s+(?P<op>[+\-*/])\s+(?P<r>.+)$", e) or re.match(r"^(?P<l>[^+\-*/]+?)(?P<op>[+\-*/])(?P<r>.+)$", e)
+    if not me:
+        raise ParseError(
+            "Calculation syntax: 'add column Profit = Sales - Cost' (supports + - * /), or 'add column Segment = if Sales > 50000 then High else Low', "
+            "'add column Days = days between Start Date and End Date', 'add column Share = percentage of Sales by Region', "
+            "'add column Cumulative = running total of Sales by Order Date', 'add column Rounded = round Sales to 2', 'add column Rank = rank by Sales'."
+        )
+
+    def operand(o: str) -> tuple[str, Any]:
+        o = o.strip().strip("()")
+        num = parse_number(o)
+        if num is not None:
+            return ("num", num)
+        return ("col", resolve_column(df, o))
+
+    return Step("add_column", {"name": name, "left": operand(me.group("l")), "op": me.group("op"),
+                               "right": operand(me.group("r")), "expr_text": e}, raw=raw)
+
+
+# ---------------------------------------------------------------------------
 # Parser
 # ---------------------------------------------------------------------------
 
@@ -503,6 +654,63 @@ _RE_COUNT_ROWS = re.compile(
 _RE_WHERE_SPLIT = re.compile(r"\s+where\s+(?P<cond>.+)$", re.I)
 _RE_COND_FALLBACK = re.compile(r"^.+(?:=|==|!=|<>|>=|<=|>|<|\bis\b|\bcontains\b|\bin\b)\s*\S+.*$", re.I)
 
+# --- lookups / joins -------------------------------------------------------
+_RE_JOIN = re.compile(
+    r"^(?:(?P<how>left|inner|outer|full)\s+)?(?:join|merge|combine)\s+(?:with|to|in)?\s*(?P<src>.+?)"
+    r"(?:\s+(?:sheet|tab)\s+(?P<sheet>.+?))?\s+(?:on|by|using)\s+(?P<key>.+)$",
+    re.I,
+)
+_RE_LOOKUP = re.compile(
+    r"^(?:lookup|vlookup|xlookup)\s+(?P<cols>.+?)\s+from\s+(?P<src>.+?)"
+    r"(?:\s+(?:sheet|tab)\s+(?P<sheet>.+?))?\s+(?:on|by|using|matching)\s+(?P<key>.+)$",
+    re.I,
+)
+
+# --- computed columns (right-hand side of 'add column X = ...') -------------
+_RE_ADD_IF = re.compile(r"^if\s+(?P<cond>.+?)\s+then\s+(?P<then>.+?)(?:\s+else\s+(?P<else>.+))?$", re.I)
+_RE_DAYS_BETWEEN = re.compile(
+    r"^(?:date\s+)?(?:difference|days?)\s+(?:in\s+days\s+)?(?:between|from)\s+(?P<a>.+?)\s+(?:and|to|until)\s+(?P<b>.+)$",
+    re.I,
+)
+_RE_ADD_SHARE = re.compile(r"^(?:percentage|percent|share)\s+of\s+(?P<val>.+?)(?:\s+by\s+(?P<grp>.+))?$", re.I)
+_RE_ADD_RUNNING = re.compile(
+    r"^(?:running|cumulative)\s+(?:total|sum)\s+of\s+(?P<val>.+?)\s+(?:by|over|ordered\s+by)\s+(?P<order>.+)$", re.I
+)
+_RE_ROUND_EXPR = re.compile(
+    r"^round\s+(?P<col>.+?)(?:\s+to\s+(?P<n>\d+)\s*(?:decimals?|dp|decimal\s+places?|places?)?)?$", re.I
+)
+_RE_RANK_EXPR = re.compile(r"^rank\s+(?:of\s+|by\s+)?(?P<col>.+?)(?:\s+(?P<dir>asc|ascending|desc|descending))?$", re.I)
+
+# --- standalone analysis / mutation commands --------------------------------
+_RE_ROUND = re.compile(
+    r"^round\s+(?:the\s+)?(?:column\s+)?(?P<col>.+?)(?:\s+to\s+(?P<n>\d+)\s*(?:decimals?|dp|decimal\s+places?|places?)?)?$", re.I
+)
+_RE_RANK = re.compile(r"^(?:add\s+)?rank(?:\s+(?:by|rows?\s+by))?\s+(?P<col>.+?)(?:\s+(?P<dir>asc|ascending|desc|descending))?$", re.I)
+_RE_CORRELATION = re.compile(
+    r"^(?:correlation|correlate|corr|pearson(?:\s+correlation)?)\s*(?:between\s+|of\s+)?(?P<a>.+?)\s+(?:and|with|vs\.?|versus)\s+(?P<b>.+)$",
+    re.I,
+)
+_RE_GROWTH_LEAD = re.compile(
+    r"^(?P<mode>yoy|year[\s-]over[\s-]year|yearly|mom|month[\s-]over[\s-]month|qoq|quarter[\s-]over[\s-]quarter)\s+"
+    r"growth\s+(?:of\s+)?(?P<val>.+?)\s+by\s+(?P<grp>.+)$",
+    re.I,
+)
+_RE_GROWTH_TRAIL = re.compile(
+    r"^growth\s+(?:of\s+)?(?P<val>.+?)\s+by\s+(?P<grp>.+?)(?:\s+(?P<mode>yoy|year[\s-]over[\s-]year|yearly|mom|month[\s-]over[\s-]month))?$",
+    re.I,
+)
+_RE_GROWTH_FREQ = re.compile(
+    r"^(?P<freq>monthly|yearly|quarterly|weekly|daily)\s+growth\s+of\s+(?P<val>.+?)(?:\s+(?:by|using)\s+(?P<datecol>.+))?$",
+    re.I,
+)
+_RE_RUNNING_TOTAL = re.compile(r"^(?:running|cumulative)\s+(?:total|sum)\s+of\s+(?P<val>.+?)\s+by\s+(?P<grp>.+)$", re.I)
+_RE_SHARE_STANDALONE = re.compile(r"^(?:share|percentage|percent)\s+of\s+(?P<val>.+?)\s+by\s+(?P<grp>.+)$", re.I)
+_RE_FORECAST = re.compile(
+    r"^forecast\s+(?:of\s+)?(?P<val>.+?)(?:\s+by\s+(?P<grp>.+?))?"
+    r"(?:\s+for\s+(?:the\s+)?next\s+(?P<n>\d+)\s+(?P<unit>months?|quarters?|weeks?|years?|days?|periods?))?$",
+    re.I,
+)
+
 
 def _strip_chart_rest(rest: str) -> str:
     r = rest.strip()
@@ -595,9 +803,7 @@ def parse_command(text: str, df: pd.DataFrame) -> Step:
 
     step = _parse_core(t, df, raw)
     if want_chart is not None:
-        if step.action == "aggregate":
-            step.chart = want_chart
-        elif step.action == "scalar":
+        if step.action in {"aggregate", "scalar", "growth", "running_total", "share", "forecast"}:
             step.chart = want_chart
         elif step.action == "histogram":
             step.chart = step.chart or "column"
@@ -662,6 +868,20 @@ def _parse_core(t: str, df: pd.DataFrame, raw: str) -> Step:
         return Step("replace", {"old": old, "new": new, "columns": cols}, raw=raw)
 
     # ---------------- split / merge / add / convert ---------------------------
+    # ---------------- join / lookup another file or sheet ----------------------
+    m = _RE_LOOKUP.match(t) or _RE_JOIN.match(t)
+    if m:
+        gd = m.groupdict()
+        src = _strip_quotes(gd["src"].strip())
+        sheet_name = _strip_quotes(gd["sheet"].strip()) if gd.get("sheet") else None
+        keys = _resolve_column_list(df, gd["key"])
+        # lookup columns come from the OTHER table, so resolve them only at execution time
+        cols = _split_and_list(_strip_quotes(gd["cols"].strip())) if gd.get("cols") else None
+        how = (gd.get("how") or "left").casefold()
+        if how == "full":
+            how = "outer"
+        return Step("join", {"source": src, "sheet": sheet_name, "keys": keys, "columns": cols, "how": how}, raw=raw)
+
     m = _RE_SPLIT.match(t)
     if m:
         col = resolve_column(df, m.group("col"))
@@ -687,24 +907,26 @@ def _parse_core(t: str, df: pd.DataFrame, raw: str) -> Step:
     m = _RE_ADD_COL.match(t)
     if m:
         name = _strip_quotes(m.group("name").strip())
-        expr = m.group("expr").strip()
-        me = re.match(r"^(?P<l>.+?)\s+(?P<op>[+\-*/])\s+(?P<r>.+)$", expr) or re.match(r"^(?P<l>[^+\-*/]+?)(?P<op>[+\-*/])(?P<r>.+)$", expr)
-        if not me:
-            raise ParseError("Calculation syntax: 'add column Profit = Sales - Cost' (supports + - * /).")
-        def operand(o: str) -> tuple[str, Any]:
-            o = o.strip().strip("()")
-            num = parse_number(o)
-            if num is not None:
-                return ("num", num)
-            return ("col", resolve_column(df, o))
-        return Step("add_column", {"name": name, "left": operand(me.group("l")), "op": me.group("op"), "right": operand(me.group("r")),
-                                   "expr_text": expr}, raw=raw)
+        if not name:
+            raise ParseError("Give the new column a name.")
+        return _parse_add_expression(df, name, m.group("expr").strip(), raw)
     m = _RE_CONVERT.match(t)
     if m:
         col = resolve_column(df, m.group("col"))
         kind = m.group("kind").casefold()
         kind = {"numeric": "number", "string": "text", "yes/no": "boolean"}.get(kind, kind)
         return Step("convert", {"col": col, "to": kind}, raw=raw)
+
+    # ---------------- round / rank the working table ---------------------------
+    m = _RE_ROUND.match(t)
+    if m:
+        col = resolve_column(df, m.group("col"))
+        return Step("round", {"col": col, "decimals": int(m.group("n")) if m.group("n") is not None else 0}, raw=raw)
+    m = _RE_RANK.match(t)
+    if m:
+        col = resolve_column(df, m.group("col"))
+        d = (m.group("dir") or "desc").casefold()
+        return Step("rank", {"col": col, "dir": "asc" if d.startswith("asc") else "desc"}, raw=raw)
 
     # ---------------- pivot ---------------------------------------------------
     m = _RE_PIVOT.match(t)
@@ -764,6 +986,61 @@ def _parse_core(t: str, df: pd.DataFrame, raw: str) -> Step:
     if mw:
         filter_text = mw.group("cond").strip()
         q = q[: mw.start()].strip()
+
+    # ---------------- time intelligence & statistics ---------------------------
+    mc = _RE_CORRELATION.match(q)
+    if mc:
+        x = resolve_column(df, mc.group("a"))
+        y = resolve_column(df, mc.group("b"))
+        return Step("correlation", {"x": x, "y": y, "filter": filter_text}, raw=raw)
+
+    mg = _RE_GROWTH_LEAD.match(q) or _RE_GROWTH_TRAIL.match(q) or _RE_GROWTH_FREQ.match(q)
+    if mg:
+        gd = mg.groupdict()
+        value, agg = _parse_measure(df, gd["val"])
+        if gd.get("freq"):
+            freq_map = {"monthly": "month", "yearly": "year", "quarterly": "quarter", "weekly": "week", "daily": "day"}
+            part_from_freq = freq_map[gd["freq"].casefold()]
+            datecol = gd.get("datecol")
+            grp_phrase = f"{datecol.strip()} {part_from_freq}" if datecol and datecol.strip() else part_from_freq
+            gname, gseries, _, gpart = _resolve_period_group(df, grp_phrase)
+        else:
+            gname, gseries, _, gpart = _resolve_period_group(df, gd["grp"])
+        mw_mode = (gd.get("mode") or "").casefold()
+        mode = "yoy" if mw_mode.startswith(("yoy", "year")) else "pop"
+        return Step("growth", {"values": [value], "agg": agg, "groups": [(gname, gseries, True)], "part": gpart,
+                               "mode": mode, "filter": filter_text}, raw=raw)
+
+    mr = _RE_RUNNING_TOTAL.match(q)
+    if mr:
+        value, agg = _parse_measure(df, mr.group("val"))
+        gname, gseries, _, gpart = _resolve_period_group(df, mr.group("grp"))
+        return Step("running_total", {"values": [value], "agg": agg, "groups": [(gname, gseries, True)], "part": gpart,
+                                      "filter": filter_text}, raw=raw)
+
+    ms = _RE_SHARE_STANDALONE.match(q)
+    if ms:
+        value, agg = _parse_measure(df, ms.group("val"))
+        groups = _resolve_group_terms(df, ms.group("grp"))
+        return Step("share", {"values": [value], "agg": agg, "groups": groups, "filter": filter_text}, raw=raw)
+
+    mf = _RE_FORECAST.match(q)
+    if mf:
+        value, agg = _parse_measure(df, mf.group("val"))
+        unit = (mf.group("unit") or "").casefold().rstrip("s")
+        unit_part = {"month": "month", "quarter": "quarter", "week": "week", "year": "year", "day": "day", "period": None}.get(unit)
+        if mf.group("grp"):
+            gname, gseries, _, gpart = _resolve_period_group(df, mf.group("grp"))
+            if unit_part and unit_part != gpart:
+                raise ParseError(
+                    f"The grouping '{gpart}' and the horizon unit '{mf.group('unit')}' don't match. "
+                    f"Try 'forecast ... by {gpart} for next N {gpart}s'."
+                )
+        else:
+            gname, gseries, _, gpart = _resolve_period_group(df, unit_part or "month")
+        horizon = int(mf.group("n")) if mf.group("n") else 3
+        return Step("forecast", {"values": [value], "agg": agg, "groups": [(gname, gseries, True)], "part": gpart,
+                                 "horizon": horizon, "filter": filter_text}, raw=raw)
 
     # "which region has the highest total amount?" -> groups ranked by the value, top row
     mw_ = _RE_WHICH.match(q)
@@ -1044,6 +1321,34 @@ class DataSession:
             return self._exec_add_column(step)
         if action == "convert":
             return self._exec_convert(step)
+        if action == "join":
+            return self._exec_join(step)
+        if action == "add_if":
+            return self._exec_add_if(step)
+        if action == "add_date_diff":
+            return self._exec_add_date_diff(step)
+        if action == "add_share":
+            return self._exec_add_share(step)
+        if action == "add_running":
+            return self._exec_add_running(step)
+        if action == "add_round":
+            return self._exec_add_round(step)
+        if action == "add_rank":
+            return self._exec_add_rank(step)
+        if action == "round":
+            return self._exec_round(step)
+        if action == "rank":
+            return self._exec_rank(step)
+        if action == "growth":
+            return self._exec_growth(step)
+        if action == "running_total":
+            return self._exec_running_total(step)
+        if action == "share":
+            return self._exec_share(step)
+        if action == "correlation":
+            return self._exec_correlation(step)
+        if action == "forecast":
+            return self._exec_forecast(step)
         if action == "pivot":
             return self._exec_pivot(step)
         if action == "summary":
@@ -1067,17 +1372,19 @@ class DataSession:
 
     # ---------------------------------------------------------- chart helpers
     def _with_chart(self, table: pd.DataFrame, title: str, chart_req: str | None, *,
-                    temporal: bool = False, group_name: str | None = None) -> tuple[pd.DataFrame, dict[str, Any]]:
+                    temporal: bool = False, group_name: str | None = None,
+                    series: list[str] | None = None) -> tuple[pd.DataFrame, dict[str, Any]]:
         ctype = _chart_kind(chart_req, temporal=temporal, nrows=len(table))
         if ctype in {"pie", "doughnut"}:
             if len(table.columns) < 2:
                 raise CommandError("Pie charts need a category column and a numeric column.")
             xcol = group_name if group_name and group_name in table.columns else str(table.columns[0])
-            ycols = [c for c in table.columns if c != xcol]
+            ycols = list(series) if series else [c for c in table.columns if c != xcol]
             if not ycols:
                 raise CommandError("Pie charts need a numeric column to show.")
             table = pie_reduce(table, xcol, ycols[0])
-        chart = make_chart(table, ctype, title=title)
+            series = [ycols[0]]
+        chart = make_chart(table, ctype, title=title, series=series)
         return table, chart
 
     # ---------------------------------------------------------------- execs
@@ -1425,6 +1732,418 @@ class DataSession:
         self._snapshot("convert column")
         self._set_df(work)
         return CommandResult(title="Convert column type", kind="text", message=msg)
+
+    # ---------------------------------------------------------- lookups / joins
+    def _resolve_lookup_source(self, source: str, sheet: str | None) -> tuple[Path, str | None]:
+        src = _strip_quotes(str(source).strip())
+        p = Path(src).expanduser()
+        suffix_try = [""] if p.suffix else ["", ".xlsx", ".csv", ".tsv", ".xls", ".json", ".parquet"]
+        bases = [p] if p.is_absolute() else [self.relative_base / p, self.path.parent / p, self.output_dir / p]
+        for b in bases:
+            for suf in suffix_try:
+                cand = b if suf == "" else b.with_name(b.name + suf)
+                if cand.exists() and cand.is_file():
+                    return cand.resolve(), sheet
+        if sheet is None:
+            for nm in self.sheet_names:
+                if nm.casefold() == src.casefold():
+                    return self.path, nm
+        dirs: list[str] = []
+        for b in bases:
+            d = str(b.parent)
+            if d not in dirs:
+                dirs.append(d)
+        raise CommandError(
+            f"I couldn't find the lookup file or sheet '{src}'. Looked in: {', '.join(dirs)}. "
+            f"Put the file next to your data file (or type its full path), or use the name of another sheet in this workbook."
+        )
+
+    def _exec_join(self, step: Step) -> CommandResult:
+        a = step.args
+        src_path, sheet_name = self._resolve_lookup_source(a["source"], a.get("sheet"))
+        try:
+            right_sheets = clean_file(src_path, sheet=sheet_name)
+        except Exception as exc:
+            raise CommandError(f"Could not read lookup source '{src_path.name}': {exc}") from exc
+        right_sheet = pick_active_sheet(right_sheets)
+        right = right_sheet.df
+        left = self.df
+
+        key_pairs: list[tuple[str, str]] = []
+        for k in a["keys"]:
+            try:
+                rk = resolve_column(right, k)
+            except AnalysisError as exc:
+                raise CommandError(
+                    f"Key column '{k}' was not found in '{src_path.name}' (sheet '{right_sheet.name}'). "
+                    f"Available columns: {', '.join(map(str, right.columns))}"
+                ) from exc
+            key_pairs.append((k, rk))
+        rkey_names = {rk for _, rk in key_pairs}
+        if a.get("columns") is not None:
+            right_cols: list[str] = []
+            for c in a["columns"]:
+                try:
+                    rc = resolve_column(right, c)
+                except AnalysisError as exc:
+                    raise CommandError(
+                        f"Column '{c}' was not found in '{src_path.name}' (sheet '{right_sheet.name}'). "
+                        f"Available columns: {', '.join(map(str, right.columns))}"
+                    ) from exc
+                if rc not in right_cols:
+                    right_cols.append(rc)
+        else:
+            right_cols = [str(c) for c in right.columns if str(c) not in rkey_names]
+        existing = set(map(str, left.columns))
+        add_cols = [c for c in right_cols if c not in existing]
+        skipped = [c for c in right_cols if c in existing]
+        source_label = f"'{src_path.name}' (sheet '{right_sheet.name}')"
+        if not add_cols:
+            msg = f"Nothing new to add from {source_label}: " + (
+                f"column(s) {', '.join(skipped)} already exist." if skipped else "it has no other columns."
+            )
+            return CommandResult(title="Join with another table", kind="text", message=msg)
+
+        work = left.copy().reset_index(drop=True)
+        left_keys = [k for k, _ in key_pairs]
+        rsmall = right[[rk for _, rk in key_pairs] + add_cols].copy()
+        rsmall.columns = left_keys + add_cols
+        rt = [f"__r_{i}" for i in range(len(left_keys))]
+        lt = [f"__l_{i}" for i in range(len(left_keys))]
+        for i, k in enumerate(left_keys):
+            mode = "num" if (column_kind(work[k]) == "number" and column_kind(rsmall[k]) == "number") else "text"
+            work[lt[i]] = normalize_join_key(work[k], mode).astype(object).to_numpy()
+            rsmall[rt[i]] = normalize_join_key(rsmall[k], mode).astype(object).to_numpy()
+        dup_keys = int(rsmall.duplicated(subset=rt, keep="first").sum())
+        rsmall = rsmall.drop_duplicates(subset=rt, keep="first")
+        probed = work[lt].merge(rsmall[rt].drop_duplicates(), left_on=lt, right_on=rt, how="inner")
+        matched = int(len(probed))
+
+        right_merge = rsmall[rt + add_cols].copy()
+        how = a["how"]
+        if how == "outer":
+            for i, k in enumerate(left_keys):
+                right_merge[f"__rk_{i}"] = rsmall[k].to_numpy()
+        merged = work.merge(right_merge, left_on=lt, right_on=rt, how=how)
+        if how == "outer":
+            for i, k in enumerate(left_keys):
+                merged[k] = merged[k].where(merged[k].notna(), merged[f"__rk_{i}"])
+            merged = merged.drop(columns=[f"__rk_{i}" for i in range(len(left_keys))])
+        merged = merged.drop(columns=lt + rt)
+
+        self._snapshot("join")
+        self._set_df(merged)
+        msg = f"Joined with {source_label} on {', '.join(left_keys)}: added {', '.join(add_cols)}. Matched {matched:,} of {len(left):,} row(s)"
+        if matched < len(left):
+            msg += f"; {len(left) - matched:,} row(s) had no match"
+        if skipped:
+            msg += f". Skipped column(s) that already exist: {', '.join(skipped)}"
+        if dup_keys:
+            msg += f". {dup_keys:,} duplicate key row(s) in the lookup table - first match used"
+        msg += "."
+        if how == "inner" and len(merged) != len(left):
+            msg += f" Inner join kept {len(merged):,} row(s)."
+        return CommandResult(title="Join with another table", kind="text", message=msg)
+
+    # ---------------------------------------------------------- computed columns
+    def _exec_add_if(self, step: Step) -> CommandResult:
+        a = step.args
+        name = a["name"]
+        if name in self.df.columns:
+            raise CommandError(f"A column called '{name}' already exists. Pick a different name.")
+        mask, _descs = parse_conditions(self.df, a["cond"])
+        then_spec = a["then"]
+        else_spec = a.get("else")
+        is_num = then_spec[0] == "num" and (else_spec is None or else_spec[0] == "num")
+        if is_num:
+            out = pd.Series(np.nan, index=self.df.index, dtype="float64")
+            out.loc[mask] = float(then_spec[1])
+            if else_spec is not None:
+                out.loc[~mask] = float(else_spec[1])
+        else:
+            def as_text(spec: tuple[str, Any] | None) -> Any:
+                if spec is None:
+                    return np.nan
+                kind, v = spec
+                if kind == "text":
+                    return v
+                return str(int(v)) if float(v).is_integer() else str(v)
+
+            out = pd.Series(np.nan, index=self.df.index, dtype=object)
+            out.loc[mask] = as_text(then_spec)
+            if else_spec is not None:
+                out.loc[~mask] = as_text(else_spec)
+        work = self.df.copy()
+        work[name] = out
+        self._snapshot("add column")
+        self._set_df(work)
+        n_rows = len(self.df)
+        matched = int(mask.sum())
+        msg = (
+            f"Added column '{name}' = IF {a['cond']} THEN {_lit_display(then_spec)} ELSE {_lit_display(else_spec) if else_spec is not None else '(blank)'}. "
+            f"{matched:,} of {n_rows:,} row(s) matched the condition."
+        )
+        return CommandResult(title="Add conditional column", kind="text", message=msg)
+
+    def _exec_add_date_diff(self, step: Step) -> CommandResult:
+        a = step.args
+        name, start, end = a["name"], a["start"], a["end"]
+        if name in self.df.columns:
+            raise CommandError(f"A column called '{name}' already exists. Pick a different name.")
+        for c in (start, end):
+            if column_kind(self.df[c]) not in ("date", "datetime"):
+                raise CommandError(f"'{c}' is not a date column, so I can't calculate days between.")
+        diff = pd.to_datetime(self.df[end]) - pd.to_datetime(self.df[start])
+        days = diff.dt.total_seconds() / 86400.0
+        work = self.df.copy()
+        work[name] = days
+        self._snapshot("add column")
+        self._set_df(work)
+        valid = days.dropna()
+        extra = f" (range {fmt_num(float(valid.min()))} to {fmt_num(float(valid.max()))} days)" if len(valid) else ""
+        msg = f"Added column '{name}' = days from {start} to {end}{extra}."
+        return CommandResult(title="Add date difference column", kind="text", message=msg)
+
+    def _exec_add_share(self, step: Step) -> CommandResult:
+        a = step.args
+        name, value, groups = a["name"], a["value"], a["groups"]
+        if name in self.df.columns:
+            raise CommandError(f"A column called '{name}' already exists. Pick a different name.")
+        if column_kind(self.df[value]) != "number":
+            raise CommandError(f"Column '{value}' is not numeric, so I can't calculate its share.")
+        vals = pd.to_numeric(self.df[value], errors="coerce").astype(float)
+        if groups:
+            gv = an.materialize_groups(self.df, groups)
+            keydf = pd.DataFrame({f"__g{i}": g[1].reset_index(drop=True) for i, g in enumerate(gv)})
+            keydf["__v"] = vals.reset_index(drop=True)
+            gsum = keydf.groupby(list(keydf.columns[:-1]), dropna=False, observed=True)["__v"].transform("sum")
+            share = keydf["__v"] / gsum.replace(0, np.nan) * 100.0
+        else:
+            total = float(vals.sum())
+            share = vals.reset_index(drop=True) / (total if total != 0 else np.nan) * 100.0
+        work = self.df.copy()
+        work[name] = share.to_numpy()
+        self._snapshot("add column")
+        self._set_df(work)
+        scope = f"within each {' and '.join(g[0] for g in groups)}" if groups else "of the grand total"
+        msg = f"Added column '{name}' = share of {value} ({scope}), in %."
+        return CommandResult(title="Add share column", kind="text", message=msg)
+
+    def _exec_add_running(self, step: Step) -> CommandResult:
+        a = step.args
+        name, value, order_col = a["name"], a["value"], a["order_col"]
+        if name in self.df.columns:
+            raise CommandError(f"A column called '{name}' already exists. Pick a different name.")
+        if column_kind(self.df[value]) != "number":
+            raise CommandError(f"Column '{value}' is not numeric, so I can't calculate a running total for it.")
+        order_idx = self.df[order_col].sort_values(kind="mergesort", na_position="last").index
+        cum = pd.to_numeric(self.df.loc[order_idx, value], errors="coerce").cumsum()
+        out = pd.Series(np.nan, index=self.df.index, dtype="float64")
+        out.loc[order_idx] = cum.to_numpy()
+        work = self.df.copy()
+        work[name] = out
+        self._snapshot("add column")
+        self._set_df(work)
+        last = out.dropna()
+        extra = f"; final running total: {fmt_num(float(last.iloc[-1]))}" if len(last) else ""
+        msg = f"Added column '{name}' = running total of {value}, ordered by {order_col}{extra}."
+        return CommandResult(title="Add running total column", kind="text", message=msg)
+
+    def _exec_add_round(self, step: Step) -> CommandResult:
+        a = step.args
+        name, col, dec = a["name"], a["col"], int(a["decimals"])
+        if name in self.df.columns:
+            raise CommandError(f"A column called '{name}' already exists. Pick a different name.")
+        if column_kind(self.df[col]) != "number":
+            raise CommandError(f"Column '{col}' is not numeric, so I can't round it.")
+        work = self.df.copy()
+        work[name] = pd.to_numeric(self.df[col], errors="coerce").round(dec)
+        self._snapshot("add column")
+        self._set_df(work)
+        return CommandResult(title="Add rounded column", kind="text", message=f"Added column '{name}' = round({col}, {dec}).")
+
+    def _default_rank_name(self) -> str:
+        name = "Rank"
+        i = 2
+        existing = set(map(str, self.df.columns))
+        while name in existing:
+            name = f"Rank ({i})"
+            i += 1
+        return name
+
+    def _exec_add_rank(self, step: Step) -> CommandResult:
+        a = step.args
+        name, col, direction = a["name"], a["col"], a["dir"]
+        if name in self.df.columns:
+            raise CommandError(f"A column called '{name}' already exists. Pick a different name.")
+        if column_kind(self.df[col]) != "number":
+            raise CommandError(f"Column '{col}' is not numeric, so I can't rank by it.")
+        rank = pd.to_numeric(self.df[col], errors="coerce").rank(method="min", ascending=(direction == "asc")).astype("Int64")
+        work = self.df.copy()
+        work[name] = rank
+        self._snapshot("add column")
+        self._set_df(work)
+        order = "lowest first" if direction == "asc" else "highest first"
+        return CommandResult(title="Add rank column", kind="text", message=f"Added column '{name}' = rank by {col} ({order}).")
+
+    def _exec_round(self, step: Step) -> CommandResult:
+        a = step.args
+        col, dec = a["col"], int(a["decimals"])
+        if column_kind(self.df[col]) != "number":
+            raise CommandError(f"Column '{col}' is not numeric, so I can't round it.")
+        work = self.df.copy()
+        work[col] = pd.to_numeric(self.df[col], errors="coerce").round(dec)
+        self._snapshot("round column")
+        self._set_df(work)
+        return CommandResult(title="Round column", kind="text", message=f"Rounded '{col}' to {dec} decimal place(s).")
+
+    def _exec_rank(self, step: Step) -> CommandResult:
+        a = step.args
+        col, direction = a["col"], a["dir"]
+        if column_kind(self.df[col]) != "number":
+            raise CommandError(f"Column '{col}' is not numeric, so I can't rank by it.")
+        name = self._default_rank_name()
+        rank = pd.to_numeric(self.df[col], errors="coerce").rank(method="min", ascending=(direction == "asc")).astype("Int64")
+        work = self.df.copy()
+        work[name] = rank
+        self._snapshot("rank")
+        self._set_df(work)
+        order = "lowest first" if direction == "asc" else "highest first"
+        return CommandResult(title="Rank rows", kind="text",
+                             message=f"Added column '{name}' = rank by {col} ({order}). Highest rank value: {int(rank.max()) if rank.notna().any() else 0}.")
+
+    # ---------------------------------------------------------- analytics helpers
+    def _filtered_view(self, filter_text: str | None) -> tuple[pd.DataFrame, str | None]:
+        if not filter_text:
+            return self.df, None
+        view, descs, _ = apply_filter(self.df, filter_text)
+        return view, " and ".join(descs)
+
+    def _exec_growth(self, step: Step) -> CommandResult:
+        a = step.args
+        view, fdesc = self._filtered_view(a.get("filter"))
+        groups = an.materialize_groups(view, a["groups"])
+        table = aggregate(view, a["values"], a["agg"], groups)
+        if table.empty:
+            raise CommandError("No rows match - the result is empty." + (f" (filter: {fdesc})" if fdesc else ""))
+        try:
+            out = growth_table(table, a["part"], a["mode"])
+        except AnalysisError as exc:
+            raise CommandError(str(exc)) from exc
+        gname = a["groups"][0][0]
+        label = "YoY Growth" if a["mode"] == "yoy" else "Growth"
+        title = f"{label}: {a['values'][0]} by {gname}"
+        if fdesc:
+            title += f" [where {fdesc}]"
+        gvals = pd.to_numeric(out["Growth (%)"], errors="coerce").dropna()
+        if len(gvals):
+            msg = f"{len(out)} period(s); latest growth: {float(gvals.iloc[-1]):+.2f}%"
+        else:
+            msg = f"{len(out)} period(s); no comparable previous period found"
+            if a["mode"] == "yoy":
+                msg += " (year-over-year needs the same period in the previous year)"
+        if fdesc:
+            msg += f"; filtered by: {fdesc}"
+        chart = None
+        if step.chart:
+            out, chart = self._with_chart(out, title, step.chart, temporal=True, group_name=gname, series=["Growth (%)"])
+        return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg)
+
+    def _exec_running_total(self, step: Step) -> CommandResult:
+        a = step.args
+        view, fdesc = self._filtered_view(a.get("filter"))
+        groups = an.materialize_groups(view, a["groups"])
+        table = aggregate(view, a["values"], a["agg"], groups)
+        if table.empty:
+            raise CommandError("No rows match - the result is empty." + (f" (filter: {fdesc})" if fdesc else ""))
+        try:
+            out = running_total_table(table)
+        except AnalysisError as exc:
+            raise CommandError(str(exc)) from exc
+        gname = a["groups"][0][0]
+        title = f"Running Total of {table.columns[1]} by {gname}"
+        if fdesc:
+            title += f" [where {fdesc}]"
+        last = pd.to_numeric(out["Running Total"], errors="coerce").dropna()
+        msg = f"{len(out)} period(s); final running total: {fmt_num(float(last.iloc[-1])) if len(last) else 'n/a'}"
+        if fdesc:
+            msg += f"; filtered by: {fdesc}"
+        chart = None
+        if step.chart:
+            out, chart = self._with_chart(out, title, step.chart, temporal=True, group_name=gname, series=["Running Total"])
+        return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg)
+
+    def _exec_share(self, step: Step) -> CommandResult:
+        a = step.args
+        view, fdesc = self._filtered_view(a.get("filter"))
+        groups = an.materialize_groups(view, a["groups"])
+        table = aggregate(view, a["values"], a["agg"], groups)
+        if table.empty:
+            raise CommandError("No rows match - the result is empty." + (f" (filter: {fdesc})" if fdesc else ""))
+        try:
+            out = share_of_table(table)
+        except AnalysisError as exc:
+            raise CommandError(str(exc)) from exc
+        gnames = [g[0] for g in a["groups"]]
+        title = f"Share of {table.columns[1]} by {' and '.join(gnames)}"
+        if fdesc:
+            title += f" [where {fdesc}]"
+        top = out.iloc[0]
+        msg = f"{len(out)} group(s); largest share: {', '.join(str(top[g]) for g in gnames)} ({float(top['Share (%)']):.2f}%)"
+        if fdesc:
+            msg += f"; filtered by: {fdesc}"
+        chart = None
+        if step.chart:
+            out, chart = self._with_chart(out, title, step.chart, group_name=gnames[0], series=["Share (%)"])
+        return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg)
+
+    def _correlation_result(self, x: str, y: str, r: float, n: int, fdesc: str | None) -> CommandResult:
+        title = f"Correlation: {y} vs {x}"
+        msg = f"Correlation between {x} and {y}: {r:+.3f} (n = {n:,}) - {correlation_label(r)}"
+        if fdesc:
+            msg += f"  (where {fdesc})"
+        table = pd.DataFrame({"Metric": [f"Correlation ({x} vs {y})"], "Value": [round(float(r), 4)]})
+        return CommandResult(title=title, kind="scalar", value=round(float(r), 4), message=msg, df=table)
+
+    def _exec_correlation(self, step: Step) -> CommandResult:
+        a = step.args
+        view, fdesc = self._filtered_view(a.get("filter"))
+        x, y = a["x"], a["y"]
+        for c in (x, y):
+            if column_kind(self.df[c]) != "number":
+                raise CommandError(f"Column '{c}' is not numeric - correlation needs two numeric columns.")
+        pair = pd.DataFrame({"x": pd.to_numeric(view[x], errors="coerce"), "y": pd.to_numeric(view[y], errors="coerce")}).dropna()
+        if len(pair) < 3:
+            raise CommandError("Correlation needs at least 3 rows where both columns have values.")
+        r = float(pair["x"].corr(pair["y"]))
+        if pd.isna(r):
+            raise CommandError(f"Can't compute correlation: '{x}' or '{y}' has no variation.")
+        return self._correlation_result(x, y, r, len(pair), fdesc)
+
+    def _exec_forecast(self, step: Step) -> CommandResult:
+        a = step.args
+        view, fdesc = self._filtered_view(a.get("filter"))
+        groups = an.materialize_groups(view, a["groups"])
+        table = aggregate(view, a["values"], a["agg"], groups)
+        if table.empty:
+            raise CommandError("No rows match - the result is empty." + (f" (filter: {fdesc})" if fdesc else ""))
+        try:
+            out, info = forecast_table(table, a["part"], a["horizon"])
+        except AnalysisError as exc:
+            raise CommandError(str(exc)) from exc
+        gname = a["groups"][0][0]
+        part = a["part"]
+        title = f"Forecast: {table.columns[1]} by {gname} (next {a['horizon']} {part}s)"
+        if fdesc:
+            title += f" [where {fdesc}]"
+        fut = "; ".join(f"{lab}: {fmt_num(val)}" for lab, val in info["future"])
+        msg = f"Linear trend forecast ({info['n']} periods, R² = {info['r2']:.2f}) -> next {a['horizon']}: {fut}"
+        if fdesc:
+            msg += f"; filtered by: {fdesc}"
+        chart = None
+        if step.chart:
+            out, chart = self._with_chart(out, title, step.chart, temporal=True, group_name=gname, series=["Actual", "Forecast"])
+        return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg)
 
     def _exec_pivot(self, step: Step) -> CommandResult:
         a = step.args
@@ -1775,6 +2494,265 @@ class DataSession:
             eng.set_current(view)
             self._big_after()
             return CommandResult(title="Convert column type", kind="text", message=msg)
+
+        if action == "join":
+            a = step.args
+            src_path, sheet_name = self._resolve_lookup_source(a["source"], a.get("sheet"))
+            try:
+                right_sheets = clean_file(src_path, sheet=sheet_name)
+            except Exception as exc:
+                raise CommandError(f"Could not read lookup source '{src_path.name}': {exc}") from exc
+            right_sheet = pick_active_sheet(right_sheets)
+            right = right_sheet.df
+            key_pairs: list[tuple[str, str]] = []
+            for k in a["keys"]:
+                try:
+                    rk = resolve_column(right, k)
+                except AnalysisError as exc:
+                    raise CommandError(
+                        f"Key column '{k}' was not found in '{src_path.name}' (sheet '{right_sheet.name}'). "
+                        f"Available columns: {', '.join(map(str, right.columns))}"
+                    ) from exc
+                key_pairs.append((k, rk))
+            rkey_names = {rk for _, rk in key_pairs}
+            if a.get("columns") is not None:
+                right_cols: list[str] = []
+                for c in a["columns"]:
+                    try:
+                        rc = resolve_column(right, c)
+                    except AnalysisError as exc:
+                        raise CommandError(
+                            f"Column '{c}' was not found in '{src_path.name}' (sheet '{right_sheet.name}'). "
+                            f"Available columns: {', '.join(map(str, right.columns))}"
+                        ) from exc
+                    if rc not in right_cols:
+                        right_cols.append(rc)
+            else:
+                right_cols = [str(c) for c in right.columns if str(c) not in rkey_names]
+            existing = set(map(str, self.df.columns))
+            add_cols = [c for c in right_cols if c not in existing]
+            skipped = [c for c in right_cols if c in existing]
+            source_label = f"'{src_path.name}' (sheet '{right_sheet.name}')"
+            if not add_cols:
+                msg = f"Nothing new to add from {source_label}: " + (
+                    f"column(s) {', '.join(skipped)} already exist." if skipped else "it has no other columns."
+                )
+                return CommandResult(title="Join with another table", kind="text", message=msg)
+            right_prep = right[[rk for _, rk in key_pairs] + add_cols].copy()
+            right_prep.columns = [k for k, _ in key_pairs] + add_cols
+            key_modes = []
+            for k in a["keys"]:
+                both_num = column_kind(self.df[k]) == "number" and column_kind(right_prep[k]) == "number"
+                key_modes.append("num" if both_num else "text")
+            total_left = eng.count()
+            view, matched, dup_keys = eng.join(right_prep, a["keys"], add_cols, a["how"], key_modes)
+            self._big_snapshot("join")
+            eng.set_current(view)
+            self._big_after()
+            new_rows = eng.count()
+            msg = f"Joined with {source_label} on {', '.join(a['keys'])}: added {', '.join(add_cols)}. Matched {matched:,} of {total_left:,} row(s)"
+            if matched < total_left:
+                msg += f"; {total_left - matched:,} row(s) had no match"
+            if skipped:
+                msg += f". Skipped column(s) that already exist: {', '.join(skipped)}"
+            if dup_keys:
+                msg += f". {dup_keys:,} duplicate key row(s) in the lookup table - first match used"
+            msg += "."
+            if a["how"] == "inner" and new_rows != total_left:
+                msg += f" Inner join kept {new_rows:,} row(s)."
+            return CommandResult(title="Join with another table", kind="text", message=msg)
+
+        if action == "add_if":
+            a = step.args
+            view, matched = eng.add_case(a["name"], a["cond"], a["then"], a.get("else"))
+            self._big_snapshot("add column")
+            eng.set_current(view)
+            self._big_after()
+            msg = (
+                f"Added column '{a['name']}' = IF {a['cond']} THEN {_lit_display(a['then'])} ELSE {_lit_display(a.get('else')) if a.get('else') is not None else '(blank)'}. "
+                f"{matched:,} of {eng.count():,} row(s) matched the condition."
+            )
+            return CommandResult(title="Add conditional column", kind="text", message=msg)
+
+        if action == "add_date_diff":
+            a = step.args
+            view = eng.add_date_diff(a["name"], a["start"], a["end"])
+            self._big_snapshot("add column")
+            eng.set_current(view)
+            self._big_after()
+            return CommandResult(title="Add date difference column", kind="text",
+                                 message=f"Added column '{a['name']}' = days from {a['start']} to {a['end']}.")
+
+        if action == "add_share":
+            a = step.args
+            view = eng.add_share(a["name"], a["value"], a["groups"])
+            self._big_snapshot("add column")
+            eng.set_current(view)
+            self._big_after()
+            scope = f"within each {' and '.join(g[0] for g in a['groups'])}" if a["groups"] else "of the grand total"
+            return CommandResult(title="Add share column", kind="text",
+                                 message=f"Added column '{a['name']}' = share of {a['value']} ({scope}), in %.")
+
+        if action == "add_running":
+            a = step.args
+            view = eng.add_running(a["name"], a["value"], a["order_col"])
+            self._big_snapshot("add column")
+            eng.set_current(view)
+            self._big_after()
+            return CommandResult(title="Add running total column", kind="text",
+                                 message=f"Added column '{a['name']}' = running total of {a['value']}, ordered by {a['order_col']}.")
+
+        if action == "add_round":
+            a = step.args
+            view = eng.add_round(a["name"], a["col"], int(a["decimals"]))
+            self._big_snapshot("add column")
+            eng.set_current(view)
+            self._big_after()
+            return CommandResult(title="Add rounded column", kind="text",
+                                 message=f"Added column '{a['name']}' = round({a['col']}, {int(a['decimals'])}).")
+
+        if action == "add_rank":
+            a = step.args
+            view = eng.add_rank(a["name"], a["col"], a["dir"])
+            self._big_snapshot("add column")
+            eng.set_current(view)
+            self._big_after()
+            order = "lowest first" if a["dir"] == "asc" else "highest first"
+            return CommandResult(title="Add rank column", kind="text",
+                                 message=f"Added column '{a['name']}' = rank by {a['col']} ({order}).")
+
+        if action == "round":
+            a = step.args
+            view = eng.round_col(a["col"], int(a["decimals"]))
+            self._big_snapshot("round column")
+            eng.set_current(view)
+            self._big_after()
+            return CommandResult(title="Round column", kind="text",
+                                 message=f"Rounded '{a['col']}' to {int(a['decimals'])} decimal place(s).")
+
+        if action == "rank":
+            a = step.args
+            existing = set(map(str, self.df.columns))
+            name = "Rank"
+            i = 2
+            while name in existing:
+                name = f"Rank ({i})"
+                i += 1
+            view = eng.add_rank(name, a["col"], a["dir"])
+            self._big_snapshot("rank")
+            eng.set_current(view)
+            self._big_after()
+            order = "lowest first" if a["dir"] == "asc" else "highest first"
+            return CommandResult(title="Rank rows", kind="text",
+                                 message=f"Added column '{name}' = rank by {a['col']} ({order}).")
+
+        if action == "growth":
+            a = step.args
+            table, fdesc = eng.aggregate(a["values"], a["agg"], a["groups"], filter_text=a.get("filter"))
+            if table.empty:
+                raise CommandError("No rows match - the result is empty." + (f" (filter: {fdesc})" if fdesc else ""))
+            try:
+                out = growth_table(table, a["part"], a["mode"])
+            except AnalysisError as exc:
+                raise CommandError(str(exc)) from exc
+            gname = a["groups"][0][0]
+            label = "YoY Growth" if a["mode"] == "yoy" else "Growth"
+            title = f"{label}: {a['values'][0]} by {gname}"
+            if fdesc:
+                title += f" [where {fdesc}]"
+            gvals = pd.to_numeric(out["Growth (%)"], errors="coerce").dropna()
+            if len(gvals):
+                msg = f"{len(out)} period(s); latest growth: {float(gvals.iloc[-1]):+.2f}%"
+            else:
+                msg = f"{len(out)} period(s); no comparable previous period found"
+                if a["mode"] == "yoy":
+                    msg += " (year-over-year needs the same period in the previous year)"
+            if fdesc:
+                msg += f"; filtered by: {fdesc}"
+            chart = None
+            if step.chart:
+                out, chart = self._with_chart(out, title, step.chart, temporal=True, group_name=gname, series=["Growth (%)"])
+            return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg)
+
+        if action == "running_total":
+            a = step.args
+            table, fdesc = eng.aggregate(a["values"], a["agg"], a["groups"], filter_text=a.get("filter"))
+            if table.empty:
+                raise CommandError("No rows match - the result is empty." + (f" (filter: {fdesc})" if fdesc else ""))
+            try:
+                out = running_total_table(table)
+            except AnalysisError as exc:
+                raise CommandError(str(exc)) from exc
+            gname = a["groups"][0][0]
+            title = f"Running Total of {table.columns[1]} by {gname}"
+            if fdesc:
+                title += f" [where {fdesc}]"
+            last = pd.to_numeric(out["Running Total"], errors="coerce").dropna()
+            msg = f"{len(out)} period(s); final running total: {fmt_num(float(last.iloc[-1])) if len(last) else 'n/a'}"
+            if fdesc:
+                msg += f"; filtered by: {fdesc}"
+            chart = None
+            if step.chart:
+                out, chart = self._with_chart(out, title, step.chart, temporal=True, group_name=gname, series=["Running Total"])
+            return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg)
+
+        if action == "share":
+            a = step.args
+            table, fdesc = eng.aggregate(a["values"], a["agg"], a["groups"], filter_text=a.get("filter"))
+            if table.empty:
+                raise CommandError("No rows match - the result is empty." + (f" (filter: {fdesc})" if fdesc else ""))
+            try:
+                out = share_of_table(table)
+            except AnalysisError as exc:
+                raise CommandError(str(exc)) from exc
+            gnames = [g[0] for g in a["groups"]]
+            title = f"Share of {table.columns[1]} by {' and '.join(gnames)}"
+            if fdesc:
+                title += f" [where {fdesc}]"
+            top = out.iloc[0]
+            msg = f"{len(out)} group(s); largest share: {', '.join(str(top[g]) for g in gnames)} ({float(top['Share (%)']):.2f}%)"
+            if fdesc:
+                msg += f"; filtered by: {fdesc}"
+            chart = None
+            if step.chart:
+                out, chart = self._with_chart(out, title, step.chart, group_name=gnames[0], series=["Share (%)"])
+            return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg)
+
+        if action == "correlation":
+            a = step.args
+            x, y = a["x"], a["y"]
+            for c in (x, y):
+                if column_kind(self.df[c]) != "number":
+                    raise CommandError(f"Column '{c}' is not numeric - correlation needs two numeric columns.")
+            r, n, fdesc = eng.correlation(x, y, a.get("filter"))
+            if n < 3:
+                raise CommandError("Correlation needs at least 3 rows where both columns have values.")
+            if r is None or (isinstance(r, float) and (np.isnan(r) or np.isinf(r))):
+                raise CommandError(f"Can't compute correlation: '{x}' or '{y}' has no variation.")
+            return self._correlation_result(x, y, float(r), n, fdesc)
+
+        if action == "forecast":
+            a = step.args
+            table, fdesc = eng.aggregate(a["values"], a["agg"], a["groups"], filter_text=a.get("filter"))
+            if table.empty:
+                raise CommandError("No rows match - the result is empty." + (f" (filter: {fdesc})" if fdesc else ""))
+            try:
+                out, info = forecast_table(table, a["part"], a["horizon"])
+            except AnalysisError as exc:
+                raise CommandError(str(exc)) from exc
+            gname = a["groups"][0][0]
+            part = a["part"]
+            title = f"Forecast: {table.columns[1]} by {gname} (next {a['horizon']} {part}s)"
+            if fdesc:
+                title += f" [where {fdesc}]"
+            fut = "; ".join(f"{lab}: {fmt_num(val)}" for lab, val in info["future"])
+            msg = f"Linear trend forecast ({info['n']} periods, R² = {info['r2']:.2f}) -> next {a['horizon']}: {fut}"
+            if fdesc:
+                msg += f"; filtered by: {fdesc}"
+            chart = None
+            if step.chart:
+                out, chart = self._with_chart(out, title, step.chart, temporal=True, group_name=gname, series=["Actual", "Forecast"])
+            return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg)
 
         if action == "pivot":
             a = step.args

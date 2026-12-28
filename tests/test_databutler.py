@@ -18,8 +18,8 @@ if str(ROOT) not in sys.path:
 
 from databutler import bigdata  # noqa: E402
 from databutler.analyze import (  # noqa: E402
-    AmbiguousColumn, AnalysisError, ColumnNotFound, aggregate, apply_filter, materialize_groups, parse_conditions,
-    parse_group_term, resolve_column,
+    AmbiguousColumn, AnalysisError, ColumnNotFound, aggregate, apply_filter, forecast_table, growth_table,
+    materialize_groups, parse_conditions, parse_group_term, resolve_column,
 )
 from databutler.clean import clean_dataframe, clean_file, fill_missing_values, parse_number  # noqa: E402
 from databutler.commands import CommandError, DataSession, ParseError, parse_command  # noqa: E402
@@ -429,6 +429,235 @@ def test_chart_and_report_workbook(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Lookups / joins, computed columns, time intelligence & statistics
+# ---------------------------------------------------------------------------
+
+def test_join_and_lookup_from_file_and_sheet(tmp_path):
+    s = _session(tmp_path)
+    r = s.execute("lookup Category, Unit Cost (BDT), Supplier from sample_product_costs.csv by Product")[0]
+    assert "added Category, Unit Cost (BDT), Supplier" in r.message
+    assert "Matched 118 of 118" in r.message
+    assert {"Category", "Unit Cost (BDT)", "Supplier"} <= set(s.df.columns)
+    by_product = s.df.set_index("Product")
+    assert by_product.loc["Premium Plan", "Supplier"].iloc[0] == "CloudSuite"
+    assert by_product.loc["Widget A", "Unit Cost (BDT)"].iloc[0] == pytest.approx(280.0)
+
+    # joining again adds nothing new and says so
+    r = s.execute("join with sample_product_costs.csv on Product")[0]
+    assert "Nothing new to add" in r.message and "already exist" in r.message
+
+    # join another sheet of the same workbook; right-hand header has different casing ("Region" vs "REGION")
+    r = s.execute("join with Targets on REGION")[0]
+    assert "added Target 2025 (BDT), Owner" in r.message
+    assert "Matched 115 of 118" in r.message and "3 row(s) had no match" in r.message
+    assert s.df["Target 2025 (BDT)"].notna().sum() == 115
+    assert s.df.loc[s.df["REGION"] == "Dhaka", "Owner"].dropna().unique().tolist() == ["R. Uddin"]
+
+    # calculated column using the looked-up value, then aggregate by the looked-up category
+    s.execute("add column Cost = Units * Unit Cost (BDT)")
+    row = s.df.dropna(subset=["Cost"]).iloc[0]
+    assert row["Cost"] == pytest.approx(row["Units"] * row["Unit Cost (BDT)"])
+    r = s.execute("total Cost by Category")[0]
+    assert set(r.df["Category"]) == {"Hardware", "Services", "Subscription"}
+    expected_total = float((s.df["Units"] * s.df["Unit Cost (BDT)"]).sum())
+    assert r.df["Total Cost"].sum() == pytest.approx(expected_total)
+
+    # undo restores the pre-join table (no lookup columns)
+    s.execute("undo")
+    assert "Category" in s.df.columns          # undo removed the Cost column only
+    s.execute("undo")                           # undo the Targets join
+    assert "Target 2025 (BDT)" not in s.df.columns
+    s.execute("undo")                           # undo the product cost lookup
+    assert "Supplier" not in s.df.columns
+
+
+def test_join_unmatched_duplicates_and_inner(tmp_path):
+    (tmp_path / "prices.csv").write_text(
+        "Product;Price;Note\nWidget A;10;first\nWidget A;99;duplicate\nGadget B;20;second\n", encoding="utf-8"
+    )
+    s = _session(tmp_path)
+    r = s.execute("join with prices.csv on Product")[0]
+    assert "added Price, Note" in r.message
+    assert "duplicate key row(s)" in r.message and "first match used" in r.message
+    matched_rows = s.df["Product"].isin(["Widget A", "Gadget B"])
+    assert s.df["Price"].notna().sum() == int(matched_rows.sum())
+    # first match wins for duplicated keys
+    assert s.df.loc[s.df["Product"] == "Widget A", "Price"].dropna().unique().tolist() == [10.0]
+    assert s.df.loc[~matched_rows, "Price"].isna().all()
+
+    # inner join keeps only matching rows
+    t = _session(tmp_path)
+    r = t.execute("inner join with prices.csv on Product")[0]
+    assert len(t.df) == int(matched_rows.sum()) and "Inner join kept" in r.message
+
+    # lookup of a single missing column and error cases
+    u = _session(tmp_path)
+    r = u.execute("lookup Note from prices.csv by Product")[0]
+    assert "added Note" in r.message and "Price" not in u.df.columns
+    with pytest.raises(CommandError):
+        u.execute("lookup Missing Column from prices.csv by Product")
+    with pytest.raises(CommandError):
+        u.execute("join with no_such_file_xyz.csv on Product")
+    with pytest.raises(CommandError):
+        u.execute("join with prices.csv on Not A Column")
+
+
+def test_computed_columns_if_share_running_rank_round(tmp_path):
+    s = _session(tmp_path)
+    r = s.execute("add column Segment = if Total Amount > 50000 then High else Low")[0]
+    assert "13 of 118 row(s) matched" in r.message
+    assert set(s.df["Segment"]) == {"High", "Low"} and int((s.df["Segment"] == "High").sum()) == 13
+
+    r = s.execute("add column Big = if region = Dhaka and Total Amount > 50000 then 1 else 0")[0]
+    expected = ((s.df["REGION"] == "Dhaka") & (s.df["Total Amount"] > 50000)).sum()
+    assert s.df["Big"].sum() == pytest.approx(float(expected))
+    r = s.execute("add column IsPaid = if Payment Status = Paid then Yes else No")[0]
+    assert set(s.df["IsPaid"]) == {"Yes", "No"}
+    assert int((s.df["IsPaid"] == "Yes").sum()) == int((s.df["Payment Status"] == "Paid").sum())
+
+    # share of the total within each region adds up to 100% per region
+    s.execute("add column Share = percentage of Total Amount by REGION")
+    grp = s.df.groupby("REGION")["Share"].sum()
+    assert all(abs(v - 100.0) < 0.05 for v in grp)
+    assert s.df.dropna(subset=["Share"])["Share"].abs().le(100).all()   # negative amounts give negative shares
+
+    # running total ordered by date reaches the grand total
+    r = s.execute("add column Cum = running total of Total Amount by Order Date")[0]
+    assert s.df["Cum"].max() == pytest.approx(float(s.df["Total Amount"].sum()))
+    ordered = s.df.sort_values("Order Date", kind="mergesort")
+    expected_cum = ordered["Total Amount"].cumsum()
+    assert np.allclose(ordered["Cum"].astype(float), expected_cum.astype(float), equal_nan=True)
+
+    # rounding
+    r = s.execute("add column Rounded = round Total Amount to 0")[0]
+    assert s.df["Rounded"].dropna().map(lambda v: float(v).is_integer()).all()
+    r = s.execute("round Units to 0")[0]
+    assert "Rounded 'Units' to 0" in r.message
+    assert s.df["Units"].dropna().map(lambda v: float(v).is_integer()).all()
+
+    # ranking (highest = 1, ties share the same rank)
+    r = s.execute("add column Sales Rank = rank by Total Amount")[0]
+    assert s.df.loc[s.df["Total Amount"].idxmax(), "Sales Rank"] == 1
+    n_max = int((s.df["Total Amount"] == s.df["Total Amount"].max()).sum())
+    assert int((s.df["Sales Rank"] == 1).sum()) == n_max
+    assert s.df["Sales Rank"].min() == 1
+    r = s.execute("rank by Total Amount asc")[0]
+    assert s.df.loc[s.df["Total Amount"].idxmin(), "Rank"] == 1
+    assert "Added column 'Rank'" in r.message
+
+    # duplicate column name is refused
+    with pytest.raises(CommandError):
+        s.execute("add column Segment = if Total Amount > 1 then A else B")
+    assert s.execute("undo")[0]  # undo the asc rank
+
+
+def test_date_difference_and_conditional_on_custom_csv(tmp_path):
+    p = tmp_path / "shipments.csv"
+    p.write_text(
+        "Order Date,Ship Date,Amount,Region\n"
+        "2024-01-01,2024-01-04,100,North\n"
+        "2024-01-10,2024-01-10,250,South\n"
+        "2024-01-15,2024-02-04,420,North\n",
+        encoding="utf-8",
+    )
+    s = DataSession(p, output_dir=tmp_path, relative_base=tmp_path)
+    r = s.execute("add column Days = days between Order Date and Ship Date")[0]
+    assert s.df["Days"].tolist() == [3.0, 0.0, 20.0]
+    assert "range 0 to 20 days" in r.message
+    s.execute("add column Priority = if Days > 10 then Late else On Time")
+    assert s.df["Priority"].tolist() == ["On Time", "On Time", "Late"]
+    with pytest.raises(CommandError):
+        s.execute("add column Bad = days between Order Date and Region")
+    with pytest.raises((CommandError, AnalysisError)):
+        s.execute("add column Bad2 = if Missing Col > 5 then A else B")
+
+
+def test_growth_running_total_share_correlation_forecast(tmp_path):
+    s = _session(tmp_path)
+
+    r = s.execute("growth of total amount by month")[0]
+    assert list(r.df.columns) == ["Month", "Total Amount", "Previous", "Growth (%)"]
+    assert len(r.df) == 12 and pd.isna(r.df["Growth (%)"].iloc[0])
+    assert r.df["Growth (%)"].iloc[1] == pytest.approx(round((256762.5 / 114430.0 - 1) * 100, 2))
+    assert "latest growth" in r.message
+    r = s.execute("chart growth of total amount by month")[0]
+    assert r.kind == "chart" and r.chart["series"] == ["Growth (%)"] and r.chart["type"] == "line"
+    r = s.execute("monthly growth of total amount")[0]
+    assert len(r.df) == 12 and r.chart is None
+    r = s.execute("yoy growth of total amount by month")[0]
+    assert r.df["Growth (%)"].isna().all() and "no comparable previous period" in r.message
+
+    r = s.execute("running total of total amount by month")[0]
+    assert list(r.df.columns) == ["Month", "Total Amount", "Running Total"]
+    assert r.df["Running Total"].iloc[-1] == pytest.approx(2414007.5)
+    assert r.df["Running Total"].is_monotonic_increasing
+    r = s.execute("chart running total of total amount by month")[0]
+    assert r.kind == "chart" and r.chart["series"] == ["Running Total"]
+
+    r = s.execute("share of total amount by region")[0]
+    assert {"REGION", "Total Amount", "Share (%)"} <= set(r.df.columns)
+    assert r.df["Share (%)"].sum() == pytest.approx(100.0, abs=0.1)
+    assert r.df.iloc[0]["REGION"] == "Rajshahi" and r.df.iloc[0]["Share (%)"] == pytest.approx(30.02)
+    r = s.execute("chart share of total amount by region")[0]
+    assert r.kind == "chart" and r.chart["series"] == ["Share (%)"]
+
+    r = s.execute("correlation units and total amount")[0]
+    expected = s.df["Units"].corr(s.df["Total Amount"])
+    expected_n = s.df[["Units", "Total Amount"]].dropna().shape[0]
+    assert r.kind == "scalar" and r.value == pytest.approx(round(expected, 4), abs=1e-3)
+    assert "positive" in r.message and f"n = {expected_n}" in r.message
+
+    r = s.execute("forecast total amount by month for next 3 months")[0]
+    assert list(r.df.columns) == ["Month", "Actual", "Forecast"]
+    assert len(r.df) == 15
+    assert r.df["Month"].iloc[-3:].tolist() == ["2025-01", "2025-02", "2025-03"]
+    assert r.df["Actual"].iloc[-3:].isna().all() and r.df["Forecast"].notna().all()
+    step = r.df["Forecast"].iloc[12] - r.df["Forecast"].iloc[11]
+    assert r.df["Forecast"].iloc[13] - r.df["Forecast"].iloc[12] == pytest.approx(step)
+    assert "R²" in r.message and "2025-01" in r.message
+    r = s.execute("chart forecast total amount by month for next 2 months")[0]
+    assert r.kind == "chart" and r.chart["series"] == ["Actual", "Forecast"] and len(r.df) == 14
+    r = s.execute("forecast total amount for next 2 months")[0]
+    assert len(r.df) == 14
+
+    with pytest.raises(CommandError):
+        s.execute("growth of total amount by region")
+    with pytest.raises(CommandError):
+        s.execute("forecast total amount by year for next 3 months")
+    with pytest.raises(CommandError):
+        s.execute("correlation region and total amount")
+
+
+def test_growth_and_forecast_helpers_for_quarters_and_weeks():
+    table = pd.DataFrame({"Month": ["2023-01", "2023-02", "2024-01", "2024-02"], "Sales": [100.0, 200.0, 150.0, 100.0]})
+    out = growth_table(table, "month", "yoy")
+    assert pd.isna(out["Growth (%)"].iloc[0]) and pd.isna(out["Growth (%)"].iloc[1])
+    assert out["Growth (%)"].iloc[2] == pytest.approx(50.0) and out["Growth (%)"].iloc[3] == pytest.approx(-50.0)
+
+    q = pd.DataFrame({"Quarter": ["2024-Q1", "2024-Q2", "2024-Q3"], "Sales": [10.0, 15.0, 7.5]})
+    oq = growth_table(q, "quarter", "pop")
+    assert oq["Growth (%)"].tolist()[1:] == pytest.approx([50.0, -50.0])
+
+    wk = pd.DataFrame({"Week": ["2024-W01", "2024-W02", "2024-W03"], "Sales": [5.0, 10.0, 20.0]})
+    ow = growth_table(wk, "week", "pop")
+    assert ow["Growth (%)"].tolist()[1:] == pytest.approx([100.0, 100.0])
+
+    # gap month: previous calendar month is missing -> growth stays blank instead of comparing wrong months
+    gap = pd.DataFrame({"Month": ["2024-01", "2024-03"], "Sales": [10.0, 30.0]})
+    og = growth_table(gap, "month", "pop")
+    assert pd.isna(og["Growth (%)"].iloc[1])
+
+    f, info = forecast_table(pd.DataFrame({"Quarter": ["2024-Q1", "2024-Q2", "2024-Q3", "2024-Q4"], "Sales": [10.0, 20.0, 30.0, 40.0]}), "quarter", 2)
+    assert f["Quarter"].iloc[-2:].tolist() == ["2025-Q1", "2025-Q2"]
+    assert f["Forecast"].iloc[-1] == pytest.approx(60.0)
+    assert info["r2"] == pytest.approx(1.0) and info["horizon"] == 2
+    fw, iw = forecast_table(pd.DataFrame({"Month": ["2024-01", "2024-02", "2024-03"], "Sales": [10.0, 20.0, 30.0]}), "month", 1)
+    assert fw["Month"].iloc[-1] == "2024-04" and fw["Forecast"].iloc[-1] == pytest.approx(40.0)
+    fy, _ = forecast_table(pd.DataFrame({"Year": ["2022", "2023", "2024"], "Sales": [10.0, 20.0, 30.0]}), "year", 1)
+    assert fy["Year"].iloc[-1] == "2025" and fy["Forecast"].iloc[-1] == pytest.approx(40.0)
+
+
+# ---------------------------------------------------------------------------
 # Big-file mode (chunked cleaning + DuckDB)
 # ---------------------------------------------------------------------------
 
@@ -550,6 +779,100 @@ def test_big_mode_chunked_cleaning_and_sql_commands(tmp_path, big_csv, monkeypat
     summary_text = " ".join(str(c.value) for row in wb["Summary"].iter_rows() for c in row if c.value is not None)
     assert "Full cleaned data saved to" in summary_text and "Full working data saved to" in summary_text
     assert len(s.report_bytes()) > 10_000
+
+
+def test_big_mode_lookups_columns_and_analytics(tmp_path, big_csv, monkeypatch):
+    path, n = big_csv
+    monkeypatch.setattr(bigdata, "BIG_CHUNK_ROWS", 3000)
+    monkeypatch.setattr(bigdata, "BIG_SAMPLE_ROWS", 900)
+    out = tmp_path / "out"
+    out.mkdir(exist_ok=True)
+    (out / "managers.csv").write_text(
+        "Product,Manager,Unit Cost,Category\nWidget A,Asha,280,Hardware\nGadget B,Bashar,760,Hardware\n", encoding="utf-8"
+    )
+    s = DataSession(path, force_big=True, output_dir=out, relative_base=out)
+    p = DataSession(path, force_big=False, output_dir=out, relative_base=out)
+
+    def both(cmd):
+        return s.execute(cmd)[0], p.execute(cmd)[0]
+
+    def same_table(a: pd.DataFrame, b: pd.DataFrame, keys: list[str], *, atol: float = 1e-6):
+        a = a.sort_values(keys).reset_index(drop=True)
+        b = b.sort_values(keys).reset_index(drop=True)
+        assert a.shape == b.shape, (a.shape, b.shape)
+        for c in a.columns:
+            if pd.api.types.is_numeric_dtype(a[c]) and pd.api.types.is_numeric_dtype(b[c]):
+                assert np.allclose(a[c].astype(float), b[c].astype(float), equal_nan=True, atol=atol), c
+            else:
+                assert a[c].astype(str).tolist() == b[c].astype(str).tolist(), c
+
+    # --- lookup adds new columns; comparison defaults are tidy
+    rb, rp = both("lookup Manager, Unit Cost, Category from managers.csv by product")
+    assert "added Manager, Unit Cost, Category" in rb.message
+    assert "Matched 9,000 of 9,000" in rb.message and rb.message == rp.message
+    rb, rp = both("total amount by Manager")
+    assert {"Asha", "Bashar"} <= set(rb.df["Manager"]) and len(rb.df) == 2   # the fixture has 2 products
+    same_table(rb.df, rp.df, ["Manager"])
+    rb, rp = both("add column Line Cost = units * Unit Cost")
+    rb, rp = both("total Line Cost by Category")
+    same_table(rb.df, rp.df, ["Category"])
+    assert set(rb.df["Category"]) == {"Hardware"}
+    rb, rp = both("join with managers.csv on product")
+    assert "Nothing new to add" in rb.message
+
+    # --- conditional column (SQL CASE) matches pandas
+    rb, rp = both("add column Segment = if amount > 50000 then High else Low")
+    assert "matched the condition" in rb.message
+    rb, rp = both("total amount by Segment")
+    same_table(rb.df, rp.df, ["Segment"])
+
+    # --- share column and share table
+    both("add column Share = percentage of amount by region")
+    rb, rp = both("total Share by region")
+    same_table(rb.df, rp.df, ["region"], atol=0.05)
+    assert np.allclose(rb.df["Total Share"].astype(float), 100.0, atol=0.05)
+    rb, rp = both("share of amount by region")
+    same_table(rb.df, rp.df, ["region"], atol=0.021)
+
+    # --- running total column ordered by date
+    both("add column Cum = running total of amount by order_date")
+    big_max = float(s.engine.query(f"SELECT MAX(Cum) AS m FROM {s.engine.current}")["m"].iloc[0])
+    assert big_max == pytest.approx(p.df["Cum"].max())
+    assert big_max == pytest.approx(float(p.df["amount"].sum()))
+
+    # --- rank column and in-place round
+    rb, rp = both("add column Amt Rank = rank by amount")
+    rb, rp = both("total amount where Amt Rank = 1")
+    assert rb.value == pytest.approx(rp.value)
+    rb, rp = both("rank by amount")
+    assert "Added column 'Rank'" in rb.message
+    rb, rp = both("round amount to 0")
+    rb, rp = both("total amount by region")
+    same_table(rb.df, rp.df, ["region"], atol=1e-6)
+
+    # --- growth / running total / forecast / correlation
+    rb, rp = both("growth of amount by month")
+    same_table(rb.df, rp.df, ["Month"])
+    assert list(rb.df.columns) == ["Month", "Total amount", "Previous", "Growth (%)"]
+    rb, rp = both("running total of amount by month")
+    same_table(rb.df, rp.df, ["Month"])
+    rb, rp = both("forecast amount by month for next 3 months")
+    assert rb.df["Month"].tolist() == rp.df["Month"].tolist() and len(rb.df) == len(rp.df) > 5
+    assert rb.df["Actual"].iloc[-3:].isna().all() and rb.df["Forecast"].notna().all()
+    assert np.allclose(rb.df["Actual"].astype(float), rp.df["Actual"].astype(float), equal_nan=True)
+    assert np.allclose(rb.df["Forecast"].astype(float), rp.df["Forecast"].astype(float), equal_nan=True)
+    rb, rp = both("correlation units and amount")
+    assert rb.kind == "scalar" and rb.value == pytest.approx(rp.value, abs=1e-6)
+    rb, rp = both("yoy growth of amount by month")
+    same_table(rb.df, rp.df, ["Month"])
+
+    # chart attachment on the new result types
+    r = s.execute("chart growth of amount by month")[0]
+    assert r.kind == "chart" and r.chart["series"] == ["Growth (%)"]
+    r = s.execute("chart forecast amount by month for next 2 months")[0]
+    assert r.kind == "chart" and r.chart["series"] == ["Actual", "Forecast"]
+    r = s.execute("chart share of amount by region")[0]
+    assert r.kind == "chart" and r.chart["series"] == ["Share (%)"]
 
 
 def test_big_mode_errors_are_friendly(tmp_path, big_csv, monkeypatch):

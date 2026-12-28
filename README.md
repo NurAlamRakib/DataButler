@@ -12,6 +12,7 @@ DataButler takes a messy Excel / CSV file - wrong headers, titles on top, mixed 
 6. Optionally attaches an **LLM front-end**: ask a completely free-form question, the LLM translates it into regular commands, and the deterministic engine validates and executes them.
 7. **Fuzzy review**: suggests near-duplicate category spellings (`Dhaaka` -> `Dhaka`) and near-duplicate rows, and merges/removes them only when you ask.
 8. **Drop-a-file automation**: point `databutler watch` at a folder (or schedule it with Task Scheduler) and every Excel/CSV dropped in becomes an automatic report with default charts.
+9. **Point & click + universal icons**: if you are not sure what to type, pick a task and choose your columns from lists - DataButler writes and runs the command. Every task has an icon (🔎 look, 🔢 total, 📈 chart, 🏆 top, 🧹 clean, ⏱ time, 🔗 join, 🛠 fix, 💾 save), and copying a whole help line (command + explanation) also works.
 
 It is deterministic (rule-based, no guessing). Without the optional AI assist it runs fully offline and never sends your data anywhere; with AI assist, only the column schema and your question go to the LLM you configure (the data rows stay on your machine).
 
@@ -49,7 +50,7 @@ databutler chat examples\sample_messy_sales.xlsx
 databutler ui
 ```
 
-or simply double-click **`DataButler.bat`** in this folder. It opens a browser page where you drag-and-drop a file, type commands in a chat box, see tables and charts instantly, and click **Download Excel report**.
+or simply double-click **`DataButler.bat`** in this folder. It opens a browser page where you drag-and-drop a file, click the suggested one-click buttons or use the **🧭 Point & click - no typing needed** panel (choose a task and your columns; the command is written for you), type commands in the chat box, see tables and charts instantly, and click **Download Excel report**.
 
 `dbtr.bat` is a shortcut for the command line (`dbtr clean myfile.xlsx`, `dbtr ask myfile.xlsx "total sales by region"`, ...).
 
@@ -113,6 +114,7 @@ Type commands the way you would ask a colleague. Case, punctuation, "please", "s
 | `average unit price by product` | Mean per group (`median`, `max`, `min`, `count`, `std` also work) |
 | `total amount where region = Dhaka and product = Widget A` | Filter + answer (any command can have `where ...`) |
 | `total amount where order_date >= 2025-01-01` | Date filters with `>`, `>=`, `<`, `<=`, `=`, `between` not needed - just combine conditions |
+| `total amount where year = 2024 and month name = Jan` | Filter on date parts: `year`, `quarter`, `month`, `week`, `weekday`, `day`, `month name` (e.g. `year = 2024`, `month = 2024-03`, `weekday = Mon`); works in big-file mode too |
 | `total amount by month` | Date grouping: `year`, `quarter`, `month`, `week`, `weekday`, `day`; or `by Order Date month` |
 | `top 5 customers by total amount` | Top / bottom N groups (`bottom 5 products by units`) |
 | `which region has the highest total amount` | The winning group (also `lowest`, `most`, `least`) |
@@ -198,7 +200,7 @@ Chart behaviour: several numeric series are never squeezed into an automatic pie
 | `filter region = Dhaka and payment status = Paid` | Keep only matching rows |
 | `undo` | Undo the last change (up to 12 steps) |
 
-Filters support `=`, `!=`, `>`, `>=`, `<`, `<=`, `contains`, `not contains`, `starts with`, `ends with`, `in`, `not in`, `is empty`, `is not empty`, combined with `and`.
+Filters support `=`, `!=`, `>`, `>=`, `<`, `<=`, `contains`, `not contains`, `starts with`, `ends with`, `in`, `not in`, `is empty`, `is not empty`, combined with `and`. The left side can also be a date part: `year = 2024`, `month = 2024-03`, `month of Order Date = 2024-03`, `quarter = 2024-Q1`, `weekday = Mon`, `month name = Jan`, `week = 2024-W01`, `day = 2024-03-15`.
 
 ### Save / export
 
@@ -440,10 +442,12 @@ streamlit_app.py             entry point for Streamlit Community Cloud (phone/on
 .streamlit/config.toml       Streamlit theme & upload-limit config
 .github/workflows/           tests.yml (CI on every push) + build-exe.yml (Windows exe on tags)
 tests/
-  test_databutler.py         50 tests: cleaning, parsing, commands, joins, computed columns,
+  test_databutler.py         57 tests: cleaning, parsing, commands, joins, computed columns,
                              growth/forecast/correlation, fuzzy/near-duplicates, multi-series
                              charts, LLM front-end (mocked + local HTTP), folder watcher, big
-                             mode, report workbook, UI smoke test
+                             mode, report workbook, UI smoke test + point & click, pasted help
+                             lines, every help example executed, suggestions always runnable,
+                             date-part filters (pandas vs big mode)
 ```
 
 Run the tests:

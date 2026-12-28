@@ -427,11 +427,66 @@ _OP_DISPLAY = {
     "does not contain": "does not contain", "starts with": "starts with", "ends with": "ends with", "in": "in",
     "not in": "not in", "is empty": "is empty", "is null": "is empty", "is not empty": "is not empty", "is not null": "is not empty",
 }
+# Word operators must be real, whitespace-separated words - otherwise ordinary text such as
+# "summary overview, column types and auto insights" matches "in" inside "insights" (or "is"
+# inside "list") and gets mistaken for a filter condition. Symbol operators may touch the column
+# (sales>1000) or have spaces around them (sales > 1000).
+_COND_WORD_OPS = (
+    r"is not empty|is not null|is empty|is null|does not contain|doesn't contain|not contains|"
+    r"starts with|ends with|not in|in|contains|is not|is"
+)
+_COND_SYM_OPS = r">=|<=|!=|<>|==|=|>|<"
 _COND_RE = re.compile(
-    r"^(?P<col>.+?)\s*(?P<op>is not empty|is not null|is empty|is null|does not contain|doesn't contain|not contains|starts with|ends with|not in|in|contains|is not|is|>=|<=|!=|<>|==|=|>|<)\s*(?P<val>.*)$",
+    rf"^(?P<col>.+?)(?:\s+(?P<op_w>{_COND_WORD_OPS})(?=\s|$)|(?:\s*(?P<op_s>{_COND_SYM_OPS})))\s*(?P<val>.*)$",
     re.I,
 )
 _COND_SPLIT = re.compile(r"\s+and\s+", re.I)
+
+
+def _cond_op(m: re.Match) -> str:
+    """Return the normalised operator of a ``_COND_RE`` match (word or symbol form)."""
+    gd = m.groupdict()
+    return (gd.get("op_w") or gd.get("op_s") or "").strip().casefold()
+
+
+def _date_part_for_condition(df: pd.DataFrame, phrase: str) -> tuple[str, pd.Series] | None:
+    """Resolve a date-part phrase used on the left of a filter, e.g. ``year``, ``month = 3``.
+
+    Accepts a bare part (``year``, ``month``, ``weekday`` ... - uses the first date column),
+    ``year of Order Date``, or ``Order Date year``.  Returns ``(label, text series)`` or None.
+    """
+    t = re.sub(r"\s+", " ", str(phrase).strip().strip("'\"")).strip()
+    if not t:
+        return None
+    low = t.casefold()
+    part: str | None = None
+    dc: str | None = None
+    if low in DATE_PARTS:
+        dcols = date_columns(df)
+        if not dcols:
+            return None
+        part, dc = DATE_PARTS[low], dcols[0]
+    else:
+        for part_key in sorted(DATE_PARTS, key=len, reverse=True):
+            m = re.fullmatch(rf"{re.escape(part_key)}\s+(?:of|from)\s+(.+)", t, flags=re.I)
+            if m:
+                dc = resolve_column(df, m.group(1))
+                _require_date(df[dc], dc)
+                part = DATE_PARTS[part_key]
+                break
+            m = re.fullmatch(rf"(.+?)\s+(?:by\s+)?{re.escape(part_key)}", t, flags=re.I)
+            if m:
+                try:
+                    candidate = resolve_column(df, m.group(1))
+                except AnalysisError:
+                    continue
+                if column_kind(df[candidate]) not in ("date", "datetime"):
+                    continue
+                dc, part = candidate, DATE_PARTS[part_key]
+                break
+    if part is None or dc is None:
+        return None
+    return f"{PART_LABEL[part]} ({dc})", date_part_series(df[dc], part)
 
 
 def _split_condition_text(text: str) -> list[str]:
@@ -476,11 +531,20 @@ def _parse_one_condition(df: pd.DataFrame, text: str) -> tuple[pd.Series, str]:
             f"I couldn't understand the condition '{text}'. Try something like: region = Dhaka and sales > 1000"
         )
     col_phrase = m.group("col").strip()
-    op_raw = m.group("op").strip().casefold()
+    op_raw = _cond_op(m)
     val = m.group("val").strip()
-    col = resolve_column(df, col_phrase)
-    s = df[col]
-    kind = column_kind(s)
+    # A date part ("year", "month of Order Date", "Order Date month") is checked before fuzzy
+    # column matching (which would otherwise "helpfully" turn "month of Order Date" into Order Date),
+    # but a real column with exactly that name still wins.
+    exact = [str(c) for c in df.columns if str(c).casefold() == col_phrase.casefold()]
+    part_col = None if len(exact) == 1 else _date_part_for_condition(df, col_phrase)
+    if part_col is not None:
+        col, s = part_col
+        kind = "text"
+    else:
+        col = resolve_column(df, col_phrase)
+        s = df[col]
+        kind = column_kind(s)
     op = op_raw
     desc = f"{col} {_OP_DISPLAY.get(op, op)}"
     empty_ops = {"is empty", "is null", "is not empty", "is not null"}

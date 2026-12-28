@@ -25,12 +25,13 @@ from databutler import fuzzy as fz  # noqa: E402
 from databutler import llm  # noqa: E402
 from databutler import watch as watch_mod  # noqa: E402
 from databutler.analyze import (  # noqa: E402
-    AmbiguousColumn, AnalysisError, ColumnNotFound, aggregate, apply_filter, forecast_table, growth_table,
-    materialize_groups, parse_conditions, parse_group_term, resolve_column,
+    AmbiguousColumn, AnalysisError, ColumnNotFound, _COND_RE, _cond_op, aggregate, apply_filter, forecast_table,
+    growth_table, materialize_groups, parse_conditions, parse_group_term, resolve_column,
 )
 from databutler.clean import clean_dataframe, clean_file, fill_missing_values, parse_number  # noqa: E402
-from databutler.commands import CommandError, DataSession, ParseError, parse_command  # noqa: E402
+from databutler.commands import HELP_SECTIONS, CommandError, DataSession, ParseError, parse_command  # noqa: E402
 from databutler.ingest import _frame_from_rows, read_file  # noqa: E402
+from databutler.suggest import growth_period, suggestions  # noqa: E402
 
 SAMPLE_XLSX = ROOT / "examples" / "sample_messy_sales.xlsx"
 SAMPLE_CSV = ROOT / "examples" / "sample_messy_orders.csv"
@@ -1410,6 +1411,40 @@ def test_streamlit_ui_smoke(monkeypatch):
     assert not at.exception
     assert len(at.get("download_button")) == 1
 
+    # pasting a whole help line (command + description) must work - not fail as a filter/column error
+    err_count = len(at.error)
+    at.chat_input[0].set_value("summary overview, column types and auto insights").run()
+    assert not at.exception
+    assert any("Data summary" in m.value for m in at.markdown)
+    at.chat_input[0].set_value("show columns list columns with their detected types").run()
+    assert not at.exception
+    assert len(at.error) == err_count                        # no new error box
+
+    # point & click builder writes and runs the command for you
+    at3 = AppTest.from_file(str(ROOT / "databutler" / "ui.py"), default_timeout=120)
+    at3.run()
+    at3.button(key="btn_demo").click().run()
+    goal = [s for s in at3.selectbox if str(s.key).startswith("guide_goal_")][0]
+    goal.select([o for o in goal.options if "Total of a number" in o][0]).run()
+    [s for s in at3.selectbox if str(s.key).startswith("guide_measure_")][0].select("Total Amount").run()
+    [s for s in at3.selectbox if str(s.key).startswith("guide_group_")][0].select("REGION").run()
+    run_btn = [b for b in at3.button if str(b.key).startswith("guide_run_")][0]
+    assert not run_btn.disabled
+    run_btn.click().run()
+    assert not at3.exception
+    assert any("Total Amount by REGION" in m.value for m in at3.markdown)
+    # and the same via the click-to-run suggestion buttons
+    assert any(str(b.key).startswith("sug_") for b in at3.button) is False   # suggestions hide after first answer
+
+    at4 = AppTest.from_file(str(ROOT / "databutler" / "ui.py"), default_timeout=120)
+    at4.run()
+    at4.button(key="btn_demo").click().run()
+    sug_buttons = [b for b in at4.button if str(b.key).startswith("sug_")]
+    assert len(sug_buttons) >= 4
+    sug_buttons[0].click().run()
+    assert not at4.exception
+    assert any("Data summary" in m.value for m in at4.markdown)
+
     # a failed upload must not leave the previous file's dashboard on screen
     at2 = AppTest.from_file(str(ROOT / "databutler" / "ui.py"), default_timeout=120)
     at2.run()
@@ -1419,3 +1454,247 @@ def test_streamlit_ui_smoke(monkeypatch):
     assert at2.session_state["session"] is None
     assert any("Could not read 'broken.csv'" in e.value for e in at2.error)
     assert len(at2.metric) == 0                             # no stale demo metrics
+
+
+# ---------------------------------------------------------------------------
+# Regression tests: plain text must never be mistaken for a filter condition,
+# every help example must work, and suggestions must always be executable
+# ---------------------------------------------------------------------------
+
+def test_condition_operators_need_word_boundaries():
+    # these contain "in"/"is" inside words - they are sentences, not conditions
+    for phrase in [
+        "summary overview, column types and auto insights",
+        "show columns list columns with their detected types",
+        "list of cities",
+        "profit margin analysis",
+        "admin",
+        "business",
+    ]:
+        assert not _COND_RE.match(phrase), phrase
+
+    # real conditions still parse, with or without spaces around symbols
+    for text, expected in [
+        ("region = Dhaka", "="), ("sales>1000", ">"), ("sales >= 1000", ">="),
+        ("name contains an", "contains"), ("status is not empty", "is not empty"),
+        ("city is not Dhaka", "is not"), ("category in [A, B]", "in"),
+        ("notes doesn't contain test", "doesn't contain"), ("day starts with 2024", "starts with"),
+        ("check-in = yes", "="), ("region is null", "is null"), ("qty != 0", "!="),
+    ]:
+        m = _COND_RE.match(text)
+        assert m is not None and _cond_op(m) == expected, text
+
+    df = pd.DataFrame({"Region": ["Dhaka", "Sylhet"], "Sales": [10.0, 20.0]})
+    assert parse_command("Region = Dhaka", df).action == "filter"
+    assert parse_command("Sales > 5", df).action == "filter"
+    for sentence in ["this is not a command", "what is the weather", "show me the weather forecast"]:
+        with pytest.raises(ParseError):
+            parse_command(sentence, df)
+
+
+def _help_parse_df() -> pd.DataFrame:
+    return pd.DataFrame({
+        "Order Date": pd.to_datetime(["2024-01-05", "2024-02-05", "2024-03-05"]),
+        "Delivery Date": pd.to_datetime(["2024-01-07", "2024-02-07", "2024-03-07"]),
+        "Region": ["Dhaka", "Sylhet", "Dhaka"],
+        "City": ["Dhaka", "Sylhet", "Dhaka"],
+        "Category": ["Hardware", "Services", "Hardware"],
+        "Product ID": ["P1", "P2", "P1"],
+        "Product": ["Widget A", "Gadget B", "Widget A"],
+        "Customer ID": ["C1", "C2", "C3"],
+        "Customer": ["Alice", "Bob", "Cara"],
+        "Full Name": ["Alice Khan", "Bob Rahman", "Cara Ali"],
+        "First": ["Alice", "Bob", "Cara"],
+        "Last": ["Khan", "Rahman", "Ali"],
+        "Units": [2.0, 5.0, 3.0],
+        "Unit Price": [10.0, 20.0, 30.0],
+        "Sales": [5000.0, 9000.0, 7000.0],
+        "Cost": [2000.0, 3000.0, 2500.0],
+        "Profit": [3000.0, 6000.0, 4500.0],
+        "Notes": ["a", "b", "c"],
+        "Payment Status": ["Paid", "Pending", "Paid"],
+    })
+
+
+def test_every_help_line_and_description_is_recognised():
+    """The web UI shows command + description; pasting the whole line must mean the same command."""
+    from databutler.commands import HELP_ALIASES, _norm_help
+
+    df = _help_parse_df()
+    checked = 0
+    for _icon, _title, items in HELP_SECTIONS:
+        for cmd, desc in items:
+            expected = parse_command(cmd, df)          # every help example itself must parse
+            if desc and "|" not in cmd:
+                pasted = f"{cmd} {desc}"
+                assert _norm_help(pasted) in HELP_ALIASES, pasted
+                got = parse_command(pasted, df)
+                assert got.action == expected.action, pasted
+                assert got.chart == expected.chart, pasted
+                assert set(got.args) == set(expected.args), pasted
+                checked += 1
+    assert checked >= 25
+
+    # spacing / case / trailing full stop from copy-paste are tolerated
+    sample = "  Summary   Overview, column types and auto insights. "
+    got = parse_command(sample, df)
+    assert got.action == "summary"
+
+
+def _single_month_export(tmp_path: Path) -> Path:
+    p = tmp_path / "public_benchmark.csv"
+    p.write_text(
+        "measured_utc,algorithm_category,mean_runtime_ms,feasibility_rate_pct\n"
+        "2026-12-06 13:12:40+00:00,Sorting,12.5,80\n"
+        "2026-12-08 09:20:00+00:00,Sorting,10.0,85\n"
+        "2026-12-10 11:00:00+00:00,Graph,21.0,70\n"
+        "2026-12-15 08:00:00+00:00,Graph,19.5,75\n"
+        "2026-12-20 14:30:00+00:00,Search,7.5,90\n"
+        "2026-12-28 16:45:00+00:00,Search,6.0,95\n",
+        encoding="utf-8",
+    )
+    return p
+
+
+def test_pasted_help_lines_execute_on_single_month_csv(tmp_path):
+    src = _single_month_export(tmp_path)
+    s = DataSession(src, output_dir=tmp_path, relative_base=tmp_path)
+    assert "measured_utc" in s.df.columns and str(s.df["measured_utc"].dtype) == "datetime64[ns]"
+
+    r = s.execute("summary overview, column types and auto insights")[0]
+    assert r.kind == "summary"
+    r = s.execute("show columns list columns with their detected types")[0]
+    assert r.kind == "text" and "measured_utc" in r.message
+
+    s2 = DataSession(src, output_dir=tmp_path, relative_base=tmp_path)
+    r = s2.execute("  Summary   Overview, column types and auto insights. ")[0]
+    assert r.kind == "summary"
+    with pytest.raises(ParseError) as excinfo:
+        s2.execute("show me the weather forecast")
+    assert "couldn't find a column" not in str(excinfo.value).lower()
+
+
+def test_suggestions_always_execute_and_single_month_uses_week(tmp_path):
+    src = _single_month_export(tmp_path)
+    base = DataSession(src, output_dir=tmp_path, relative_base=tmp_path)
+    assert growth_period(base.df) == "week"                 # only one month -> month-over-month is impossible
+    cmds = suggestions(base.df)
+    assert cmds[0] == "summary" and len(cmds) == 6
+    growth = [c for c in cmds if c.startswith("growth ")]
+    assert growth and all(c.endswith("by week") for c in growth)
+    assert not any(c.startswith("growth ") and c.endswith("by month") for c in cmds)
+    for cmd in cmds:
+        s = DataSession(src, output_dir=tmp_path, relative_base=tmp_path)
+        assert s.execute(cmd)[0] is not None, cmd
+
+    # same guarantee on the demo workbook and on a numeric-free file
+    base = _session(tmp_path)
+    for cmd in suggestions(base.df):
+        s = _session(tmp_path)
+        assert s.execute(cmd)[0] is not None, cmd
+    text_only = pd.DataFrame({"Region": ["Dhaka", "Sylhet", "Dhaka"], "Note": ["a", "b", "a"]})
+    assert suggestions(text_only) == ["summary", "remove duplicates"]
+
+
+def _make_help_fixture(base: Path) -> None:
+    regions = ["Dhaka", "Chattogram"]
+    rows = []
+    for i in range(12):
+        month = (i % 6) + 1
+        day = min(5 + (i % 3) * 7, 28)
+        rows.append({
+            "Order Date": pd.Timestamp(2024, month, day),
+            "Delivery Date": pd.Timestamp(2024, month, day) + pd.Timedelta(days=2),
+            "Region": regions[i % 2],
+            "City": ["Dhaka", "Dhka", "Chattogram", "Chattogrm"][i % 4],
+            "Category": ["Electronics", "Grocery"][i % 2],
+            "Product ID": ["P1", "P2"][i % 2],
+            "Product": ["Widget A", "Widget B"][i % 2],
+            "Customer ID": ["C1", "C2", "C3"][i % 3],
+            "Customer": ["Alice", "Bob", "Cara"][i % 3],
+            "Full Name": ["Alice Khan", "Bob Rahman", "Cara Ali"][i % 3],
+            "First": ["Alice", "Bob", "Cara"][i % 3],
+            "Last": ["Khan", "Rahman", "Ali"][i % 3],
+            "Units": float(2 + i % 5),
+            "Unit Price": float(100 + i * 10),
+            "Sales": float(5000 + i * 1000),
+            "Cost": float(2000 + i * 500),
+            "Profit": float(3000 + i * 500),
+            "Notes": "n" if i % 4 else None,
+            "Payment Status": ["Paid", "Pending"][i % 2],
+        })
+    with pd.ExcelWriter(base / "help_data.xlsx") as xw:
+        pd.DataFrame(rows).to_excel(xw, sheet_name="Sheet1", index=False)
+        pd.DataFrame({
+            "Customer ID": ["C1", "C2", "C3"],
+            "Customer": ["Alice", "Bob", "Cara"],
+            "Tier": ["Gold", "Silver", "Gold"],
+        }).to_excel(xw, sheet_name="Customers", index=False)
+    costs = pd.DataFrame({"Product ID": ["P1", "P2"], "Category": ["Electronics", "Grocery"], "Unit Cost": [60.0, 45.0]})
+    costs.to_csv(base / "product_costs.csv", index=False)
+    costs.to_excel(base / "product_costs.xlsx", sheet_name="Sheet1", index=False)
+    pd.DataFrame({"Product ID": ["P1", "P2"], "Price": [120.0, 80.0]}).to_csv(base / "prices.csv", index=False)
+
+
+def test_every_help_example_executes_end_to_end(tmp_path):
+    """Run literally every example from the help cheat sheet on suitable data (pandas engine)."""
+    _make_help_fixture(tmp_path)
+    ran = 0
+    for _icon, title, items in HELP_SECTIONS:
+        for cmd, _desc in items:
+            variants = [cmd]
+            if "|" in cmd:
+                variants = [cmd.replace("0 | median | mean | mode", m) for m in ("0", "median", "mean", "mode")]
+            for c in variants:
+                s = DataSession(tmp_path / "help_data.xlsx", output_dir=tmp_path, relative_base=tmp_path)
+                # the examples are alternatives, so clear columns that another example creates
+                if c.startswith('split "Full Name"'):
+                    s.execute("drop columns First, Last")
+                elif c.startswith("merge First and Last"):
+                    s.execute("drop columns Full Name")
+                elif c.startswith("add column Profit ="):
+                    s.execute("drop columns Profit")
+                elif c == "chart it":
+                    s.execute("total sales by region")
+                try:
+                    results = s.execute(c)
+                except Exception as exc:  # pragma: no cover - failure message shows the example
+                    pytest.fail(f"help example failed ({title}): {c!r} -> {type(exc).__name__}: {exc}")
+                assert results, c
+                ran += 1
+    assert ran >= 60
+    assert (tmp_path / "result.xlsx").exists() and (tmp_path / "result.csv").exists()
+
+
+def test_date_part_filters_match_between_pandas_and_big_mode(tmp_path):
+    src = tmp_path / "dates_sales.csv"
+    src.write_text(
+        "Order Date,Region,Sales\n"
+        "2024-01-01,Dhaka,100\n"
+        "2024-01-03,Dhaka,200\n"
+        "2024-02-05,Sylhet,300\n"
+        "2024-03-04,Dhaka,400\n"
+        "2024-03-06,Sylhet,50\n"
+        "2025-01-06,Dhaka,1000\n",
+        encoding="utf-8",
+    )
+    big_out = tmp_path / "bigout"; big_out.mkdir()
+    pd_s = DataSession(src, output_dir=tmp_path, relative_base=tmp_path)
+    big_s = DataSession(src, force_big=True, output_dir=big_out, relative_base=tmp_path)
+    assert big_s.big is True
+    expected = {
+        "total sales where region = Dhaka and year = 2024": 700.0,
+        "total sales where year = 2025": 1000.0,
+        "total sales where month = 2024-03": 450.0,
+        "total sales where month of Order Date = 2024-03": 450.0,
+        "total sales where Order Date year = 2024": 1050.0,
+        "total sales where weekday = Mon": 1800.0,
+        "total sales where month name = Jan": 1300.0,
+        "total sales where year >= 2025": 1000.0,
+        "total sales where region in [Dhaka, Sylhet] and year = 2024": 1050.0,
+    }
+    for cmd, value in expected.items():
+        rp = pd_s.execute(cmd)[0]
+        rb = big_s.execute(cmd)[0]
+        assert rp.kind == "scalar" and rp.value == pytest.approx(value), cmd
+        assert rb.kind == "scalar" and rb.value == pytest.approx(value), cmd

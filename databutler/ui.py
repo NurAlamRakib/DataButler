@@ -19,9 +19,10 @@ import pandas as pd  # noqa: E402
 import streamlit as st  # noqa: E402
 
 from databutler.clean import fmt_num  # noqa: E402
-from databutler.commands import COMMAND_HELP, CommandError, DataSession, describe_dataframe  # noqa: E402
+from databutler.commands import HELP_SECTIONS, CommandError, DataSession, describe_dataframe  # noqa: E402
 from databutler.ingest import IngestError  # noqa: E402
 from databutler.llm import LLMConfig, LLMError, execute_with_ai  # noqa: E402
+from databutler.suggest import suggestions as _suggest_commands  # noqa: E402
 
 st.set_page_config(page_title="DataButler - one command data cleaner", page_icon=":bar_chart:", layout="wide")
 
@@ -217,56 +218,141 @@ def _render_message(msg: dict) -> None:
         _render_result(msg["result"])
 
 
-def _suggestions(df: pd.DataFrame) -> list[str]:
-    """Build example commands from the actual columns of the uploaded file."""
-    nums: list[str] = []
-    for c in df.columns:
-        if pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c]):
-            s = pd.to_numeric(df[c], errors="coerce").dropna()
-            if len(s) and s.nunique() > 1:
-                # prefer columns with large values/ranges as the main measure
-                nums.append((float(s.max() - s.min()), str(c)))
-    nums.sort(reverse=True)
-    num_cols = [c for _, c in nums]
+def _suggestion_label(cmd: str) -> str:
+    """Universal icon + the command itself, so people learn the words as they click."""
+    low = cmd.casefold()
+    if low == "summary":
+        icon = "🔎"
+    elif low.startswith(("chart ", "plot ", "pie ", "histogram", "scatter")):
+        icon = "📈"
+    elif low.startswith(("growth", "running", "share", "forecast", "correlation")):
+        icon = "⏱"
+    elif low.startswith(("remove", "drop", "fill", "find", "merge", "replace")):
+        icon = "🧹"
+    elif low.startswith("top "):
+        icon = "🏆"
+    else:
+        icon = "🔢"
+    return f"{icon} {cmd}"
+
+
+def _quote_col(name: str) -> str:
+    """Column name -> a safely quoted token for a command."""
+    return '"' + str(name).replace('"', "") + '"'
+
+
+def _column_roles(df: pd.DataFrame) -> tuple[list[str], list[str], list[str]]:
+    numeric = [
+        str(c) for c in df.columns
+        if pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c])
+    ]
     dates = [str(c) for c in df.columns if pd.api.types.is_datetime64_any_dtype(df[c])]
-    cats_all = []
-    for c in df.columns:
-        name = str(c)
-        if name in num_cols or name in dates:
-            continue
-        if pd.api.types.is_bool_dtype(df[c]):
-            continue
-        try:
-            nun = int(df[c].nunique(dropna=True))
-        except Exception:
-            continue
-        if 1 < nun <= 40:
-            cats_all.append((nun, name))
-    cats_all.sort()
-    cats = [c for _, c in cats_all]
-    out: list[str] = ["summary"]
-    if num_cols and cats:
-        n = num_cols[0]
-        c_group = cats[0]          # lowest-cardinality category (e.g. Region / Status)
-        c_top = cats[-1]           # highest-cardinality category (e.g. Customer / Product)
-        lead = "" if n.casefold().startswith(("total", "sales", "revenue", "amount")) else "total "
-        out.append(f"{lead}{n} by {c_group}")
-        if dates:
-            out.append(f"chart {lead}{n} by month")
-            out.append(f"growth of {lead}{n} by month")
-        else:
-            out.append(f"chart {lead}{n} by {c_group}")
-        out.append(f"top 5 {c_top} by {n}")
-    elif num_cols:
-        out.append(f"average {num_cols[0]}")
-        if dates:
-            out.append(f"chart {num_cols[0]} by month")
-    out.append("remove duplicates")
-    seen: list[str] = []
-    for s in out:
-        if s not in seen:
-            seen.append(s)
-    return seen[:6]
+    others = [str(c) for c in df.columns if str(c) not in numeric and str(c) not in dates]
+    return numeric, dates, others
+
+
+_GUIDE_GOALS: tuple[tuple[str, str], ...] = (
+    ("🔎 Summary - clean report, column types & insights", "summary"),
+    ("🔢 Total of a number by group (e.g. total sales by region)", "total"),
+    ("📈 Chart of a total by group or month", "chart"),
+    ("🏆 Top N by total (biggest customers, products ...)", "top"),
+    ("🔎 Filter rows - keep rows that match a condition", "filter"),
+    ("🧽 Fill missing values in a column", "fill"),
+    ("🧹 Remove duplicate rows", "dedupe"),
+)
+
+
+def _guided_builder(session: DataSession) -> None:
+    """Point-and-click command builder: pick options from lists, DataButler writes the command."""
+    df = session.df
+    serial = st.session_state.serial
+    numeric, dates, others = _column_roles(df)
+    all_cols = [str(c) for c in df.columns]
+    measure_opts = numeric or all_cols
+    group_opts: list[tuple[str, str]] = [(name, _quote_col(name)) for name in others]
+    if dates:
+        for part, label in (("month", "Month"), ("week", "Week"), ("day", "Day"), ("quarter", "Quarter"), ("year", "Year")):
+            group_opts.append((f"📅 {label} (from a date column)", part))
+    if not group_opts:
+        group_opts = [(c, _quote_col(c)) for c in all_cols]
+
+    with st.expander("🧭 Point & click - no typing needed", expanded=not st.session_state.messages):
+        st.caption("Pick what you want and choose your columns from the lists, then press **Run**. "
+                   "The command is written for you and shown in the chat.")
+        labels = [label for label, _ in _GUIDE_GOALS]
+        goal_label = st.selectbox("What do you want to do?", labels, key=f"guide_goal_{serial}")
+        goal = dict(_GUIDE_GOALS)[goal_label]
+        cmd: str | None = None
+        ready = True
+
+        if goal in {"summary", "dedupe"}:
+            cmd = "summary" if goal == "summary" else "remove duplicates"
+
+        elif goal in {"total", "chart", "top"}:
+            c1, c2 = st.columns(2)
+            if goal == "top":
+                n = c1.number_input("How many?", min_value=1, max_value=50, value=5, step=1, key=f"guide_n_{serial}")
+                g_label = c2.selectbox(
+                    "Which group?", [label for label, _ in group_opts], key=f"guide_group_{serial}",
+                )
+                g_expr = dict(group_opts)[g_label]
+                m_label = c1.selectbox("Which number?", measure_opts, key=f"guide_measure_{serial}")
+                cmd = f"top {int(n)} {g_expr} by {_quote_col(m_label)}"
+            else:
+                m_label = c1.selectbox("Which number?", measure_opts, key=f"guide_measure_{serial}")
+                g_label = c2.selectbox(
+                    "Group by", [label for label, _ in group_opts], key=f"guide_group_{serial}",
+                )
+                g_expr = dict(group_opts)[g_label]
+                prefix = "chart total" if goal == "chart" else "total"
+                cmd = f"{prefix} {_quote_col(m_label)} by {g_expr}"
+
+        elif goal == "filter":
+            c1, c2, c3 = st.columns([2, 1.2, 1.8])
+            col = c1.selectbox("Column", all_cols, key=f"guide_fcol_{serial}")
+            op = c2.selectbox(
+                "Condition", ["=", "contains", ">", ">=", "<", "<=", "!="], key=f"guide_fop_{serial}",
+            )
+            val = c3.text_input("Value", placeholder="e.g. Dhaka or 1000", key=f"guide_fval_{serial}")
+            if val.strip():
+                cmd = f'filter {_quote_col(col)} {op} "{val.strip().replace(chr(34), "")}"'
+            else:
+                ready = False
+                st.caption("Type a value in the box above (for example a region name or a number).")
+
+        elif goal == "fill":
+            c1, c2 = st.columns(2)
+            col = c1.selectbox("Which column has missing values?", all_cols, key=f"guide_fillcol_{serial}")
+            method = c2.selectbox(
+                "Fill with", ["auto", "0", "mean", "median", "mode"], key=f"guide_fillhow_{serial}",
+                format_func=lambda m: {
+                    "auto": "Auto (best guess for the column)",
+                    "0": "0 (zero)",
+                    "mean": "Mean (average)",
+                    "median": "Median (middle value)",
+                    "mode": "Mode (most common value)",
+                }.get(m, m),
+            )
+            cmd = f"fill missing in {_quote_col(col)} with {method}"
+
+        if cmd:
+            st.caption(f"Command: `{cmd}`")
+        if st.button("▶ Run", key=f"guide_run_{serial}", type="primary", width="stretch", disabled=not (ready and cmd)):
+            _handle_command(cmd or "")
+            st.rerun()
+
+
+def _render_help() -> None:
+    """Visual cheat sheet with universal icons; the command is in its own code block so copying is safe."""
+    st.caption("Type a command in the chat box below. Copy only the `code` part, replace example words "
+               "with your own column names. Icons show the kind of task.")
+    for icon, title, items in HELP_SECTIONS:
+        st.markdown(f"**{icon} {title}**")
+        for cmd, desc in items:
+            line = f"- `{cmd}`"
+            if desc:
+                line += f"  \n  {desc}"
+            st.markdown(line)
 
 
 # ---------------------------------------------------------------------------
@@ -378,8 +464,8 @@ def _sidebar() -> None:
                     "DATABUTLER_LLM_BASE_URL (e.g. http://localhost:11434/v1 for Ollama) and restart the app "
                     "to let an LLM translate free-form questions into commands."
                 )
-        with st.expander("What can I type?"):
-            st.text(COMMAND_HELP)
+        with st.expander("❓ What can I type? (examples)"):
+            _render_help()
 
 
 # ---------------------------------------------------------------------------
@@ -446,17 +532,18 @@ def _cleaning_card(session: DataSession, display_name: str) -> None:
 
 def _chat(session: DataSession) -> None:
     if not st.session_state.messages:
-        st.markdown("##### Try one of these")
-        sugs = _suggestions(session.df)
+        st.markdown("##### 👉 Try one of these (one click)")
+        sugs = _suggest_commands(session.df)
         cols = st.columns(3)
         for i, sug in enumerate(sugs):
-            if cols[i % 3].button(sug, key=f"sug_{i}_{st.session_state.serial}", width="stretch"):
+            if cols[i % 3].button(_suggestion_label(sug), key=f"sug_{i}_{st.session_state.serial}", width="stretch", help=f"Runs: {sug}"):
                 _handle_command(sug)
                 st.rerun()
+        _guided_builder(session)
     for msg in st.session_state.messages:
         with st.chat_message(msg["role"]):
             _render_message(msg)
-    prompt = st.chat_input("Type a command, e.g. total amount by region  -  or 'help'")
+    prompt = st.chat_input("Type what you want in plain English, e.g. total amount by region  -  or 'help'")
     if prompt:
         _handle_command(prompt)
         st.rerun()

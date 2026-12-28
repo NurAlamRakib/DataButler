@@ -19,8 +19,8 @@ import numpy as np
 import pandas as pd
 
 from .analyze import (
-    AGG_LABEL, AmbiguousColumn, AnalysisError, ColumnNotFound, _COND_RE, _OP_DISPLAY, _parse_value_list,
-    _split_condition_text, agg_column_name, date_columns, resolve_column,
+    AGG_LABEL, AmbiguousColumn, AnalysisError, ColumnNotFound, DATE_PARTS, PART_LABEL, _COND_RE, _OP_DISPLAY,
+    _cond_op, _parse_value_list, _split_condition_text, agg_column_name, date_columns, resolve_column,
 )
 from .clean import (
     CleanReport, CleanedSheet, SENTINELS, YES_VALUES, NO_VALUES, _TOTAL_LABEL, _NOTE_WORDS, _build_insights,
@@ -440,6 +440,60 @@ def _clean_cond_text(text: str) -> str:
     return re.sub(r"^(?:where|with|that have|having|filter(?: by)?|only|for which)\s+", "", text.strip(), flags=re.I).strip()
 
 
+def _date_part_sql(schema: pd.DataFrame, phrase: str) -> tuple[str, str] | None:
+    """Resolve a date-part condition phrase to (column label, DuckDB SQL text expression)."""
+    t = re.sub(r"\s+", " ", str(phrase).strip().strip("'\"")).strip()
+    if not t:
+        return None
+    low = t.casefold()
+    part: str | None = None
+    dc: str | None = None
+    if low in DATE_PARTS:
+        dcols = date_columns(schema)
+        if not dcols:
+            return None
+        part, dc = DATE_PARTS[low], dcols[0]
+    else:
+        for part_key in sorted(DATE_PARTS, key=len, reverse=True):
+            m = re.fullmatch(rf"{re.escape(part_key)}\s+(?:of|from)\s+(.+)", t, flags=re.I)
+            if m:
+                dc = resolve_column(schema, m.group(1))
+                if column_kind(schema[dc]) not in ("date", "datetime"):
+                    raise AnalysisError(f"'{dc}' is not a date column, so it has no {part_key}.")
+                part = DATE_PARTS[part_key]
+                break
+            m = re.fullmatch(rf"(.+?)\s+(?:by\s+)?{re.escape(part_key)}", t, flags=re.I)
+            if m:
+                try:
+                    candidate = resolve_column(schema, m.group(1))
+                except AnalysisError:
+                    continue
+                if column_kind(schema[candidate]) not in ("date", "datetime"):
+                    continue
+                dc, part = candidate, DATE_PARTS[part_key]
+                break
+    if part is None or dc is None:
+        return None
+    q = qi(dc)
+    if part == "year":
+        expr = f"strftime({q}, '%Y')"
+    elif part == "month":
+        expr = f"strftime({q}, '%Y-%m')"
+    elif part == "quarter":
+        expr = f"(strftime({q}, '%Y') || '-Q' || CAST(quarter({q}) AS VARCHAR))"
+    elif part == "week":
+        expr = f"strftime({q}, '%G-W%V')"
+    elif part == "day":
+        expr = f"strftime({q}, '%Y-%m-%d')"
+    elif part == "weekday":
+        expr = _WEEKDAY_SQL.format(q=q)
+    elif part == "month_name":
+        expr = _MONTHNAME_SQL.format(q=q)
+    else:
+        return None
+    return f"{PART_LABEL[part]} ({dc})", expr
+
+
 def cond_sql(schema: pd.DataFrame, text: str) -> tuple[str, list[str]]:
     """Translate a natural-language filter into a SQL WHERE expression."""
     text = _clean_cond_text(text)
@@ -452,11 +506,20 @@ def cond_sql(schema: pd.DataFrame, text: str) -> tuple[str, list[str]]:
         m = _COND_RE.match(part.strip())
         if not m:
             raise AnalysisError(f"I couldn't understand the condition '{part}'. Try: region = Dhaka and sales > 1000")
-        col = resolve_column(schema, m.group("col").strip())
-        op = m.group("op").strip().casefold()
+        col_phrase = m.group("col").strip()
+        op_raw = _cond_op(m)
+        op = op_raw
         val = m.group("val").strip()
-        kind = column_kind(schema[col])
-        q = qi(col)
+        # date parts are checked before fuzzy column matching; an exact column name still wins
+        exact = [str(c) for c in schema.columns if str(c).casefold() == col_phrase.casefold()]
+        part = None if len(exact) == 1 else _date_part_sql(schema, col_phrase)
+        if part is not None:
+            col, q = part        # q is a SQL text expression for the date part
+            kind = "text"
+        else:
+            col = resolve_column(schema, col_phrase)
+            kind = column_kind(schema[col])
+            q = qi(col)
         shown_op = _OP_DISPLAY.get(op, op)
 
         if op in {"is empty", "is null", "is not empty", "is not null"}:
@@ -470,7 +533,7 @@ def cond_sql(schema: pd.DataFrame, text: str) -> tuple[str, list[str]]:
             continue
 
         if val == "" and op not in {"=", "=="}:
-            raise AnalysisError(f"Missing value after '{m.group('op')}' in '{part}'.")
+            raise AnalysisError(f"Missing value after '{op_raw}' in '{part}'.")
         if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
             val = val[1:-1]
 
@@ -500,7 +563,7 @@ def cond_sql(schema: pd.DataFrame, text: str) -> tuple[str, list[str]]:
                 raise AnalysisError(f"'{val}' is not a number (column '{col}' is numeric).")
             sql_op = {"=": "=", "==": "=", "is": "=", "!=": "<>", "<>": "<>", "is not": "<>", ">": ">", ">=": ">=", "<": "<", "<=": "<="}.get(op)
             if sql_op is None:
-                raise AnalysisError(f"Operator '{m.group('op')}' does not work on numeric column '{col}'.")
+                raise AnalysisError(f"Operator '{op_raw}' does not work on numeric column '{col}'.")
             clauses.append(f"{q} {sql_op} {_num_lit(num)}")
             descs.append(f"{col} {shown_op} {fmt_num(num)}")
             continue
@@ -535,7 +598,7 @@ def cond_sql(schema: pd.DataFrame, text: str) -> tuple[str, list[str]]:
             lit = f"DATE '{ts:%Y-%m-%d}'" if date_only else f"TIMESTAMP '{ts:%Y-%m-%d %H:%M:%S}'"
             sql_op = {"=": "=", "==": "=", "is": "=", "!=": "<>", "<>": "<>", "is not": "<>", ">": ">", ">=": ">=", "<": "<", "<=": "<="}.get(op)
             if sql_op is None:
-                raise AnalysisError(f"Operator '{m.group('op')}' does not work on date column '{col}'.")
+                raise AnalysisError(f"Operator '{op_raw}' does not work on date column '{col}'.")
             clauses.append(f"{col_expr} {sql_op} {lit}")
             descs.append(f"{col} {shown_op} {ts:%Y-%m-%d}")
             continue
@@ -555,7 +618,7 @@ def cond_sql(schema: pd.DataFrame, text: str) -> tuple[str, list[str]]:
                 clauses.append(f"({q} IS NOT NULL AND {q} <> {'TRUE' if b else 'FALSE'})")
                 descs.append(f"{col} = {'No' if b else 'Yes'}")
             else:
-                raise AnalysisError(f"Operator '{m.group('op')}' does not work on yes/no column '{col}'.")
+                raise AnalysisError(f"Operator '{op_raw}' does not work on yes/no column '{col}'.")
             continue
 
         # text
@@ -590,7 +653,7 @@ def cond_sql(schema: pd.DataFrame, text: str) -> tuple[str, list[str]]:
             clauses.append(f"({low_expr} {op} {ql(v)} AND TRIM(CAST({q} AS VARCHAR)) <> '')")
             descs.append(f"{col} {shown_op} {val}")
         else:
-            raise AnalysisError(f"Operator '{m.group('op')}' does not work on text values.")
+            raise AnalysisError(f"Operator '{op_raw}' does not work on text values.")
     return " AND ".join(clauses), descs
 
 

@@ -70,86 +70,117 @@ class CommandResult:
     chart_hint: dict[str, Any] | None = None  # e.g. {"type": "multi_group", "groups": [...]}
 
 
-COMMAND_HELP = """\
-Things you can type (plain English, no special syntax needed):
+# Help is defined once as data: the CLI/chat cheat sheet (COMMAND_HELP) is generated from it, the
+# web UI renders it with universal icons, and pasted help lines (command + description) are
+# recognised by parse_command (HELP_ALIASES), so copying a line from the help never errors.
+HELP_SECTIONS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
+    ("🔎", "LOOK AT THE DATA", (
+        ("summary", "overview, column types and auto insights"),
+        ("show columns", "list columns with their detected types"),
+        ("show", "preview the first rows"),
+    )),
+    ("📊", "ASK QUESTIONS", (
+        ("total sales by region", "sum of a numeric column per group"),
+        ("average price per category", "mean / median / max / min / count / std"),
+        ("sales by month", "automatic date grouping (year, quarter, month, week)"),
+        ("total sales where region = Dhaka and year = 2024", ""),
+        ("top 5 customers by sales", "top / bottom N groups"),
+        ("top 10 rows by sales", "preview the biggest rows"),
+        ("how many rows", "row count"),
+    )),
+    ("📈", "CHARTS (saved into the Excel report)", (
+        ("chart total sales by region", ""),
+        ("chart bar of total sales by region", ""),
+        ("plot line of sales by month", ""),
+        ("pie chart of sales by region", ""),
+        ("chart total sales by region and product", "grouped bars (one series per product)"),
+        ("chart pivot total sales by region and product", ""),
+        ("histogram of unit price", ""),
+        ("scatter sales vs profit", ""),
+        ("chart it", "chart the previous result (understands pivots & multi-column group-bys; multi-series charts)"),
+    )),
+    ("🧹", "DATA QUALITY: FUZZY / NEAR DUPLICATES", (
+        ("find fuzzy values", "suggested spelling merges for categories (typos)"),
+        ("find fuzzy values in City, Region at 90%", ""),
+        ("merge fuzzy values", 'apply those merges (optionally "in City")'),
+        ("find near duplicates", "row pairs that match on most columns"),
+        ("remove near duplicates", "drop them, keeping the most complete row per group"),
+    )),
+    ("⏱", "TIME & STATISTICS", (
+        ("growth of total sales by month", 'month-over-month growth % (add "yoy" for year-over-year)'),
+        ("running total of sales by month", "cumulative total over time"),
+        ("share of sales by region", "each group's share of the total (%)"),
+        ("forecast sales by month for next 3 months", "linear trend forecast"),
+        ("correlation units and sales", "Pearson correlation between two numeric columns"),
+    )),
+    ("🔗", "LOOK UP / JOIN ANOTHER FILE OR SHEET", (
+        ("join with product_costs.xlsx on Product ID", ""),
+        ("join with prices.csv sheet Sheet1 on Product ID", ""),
+        ("join with Customers on Customer ID", "(another sheet of the same workbook)"),
+        ("lookup Category, Unit Cost from product_costs.csv by Product ID", ""),
+    )),
+    ("🛠", "ORGANISE / FIX", (
+        ("remove duplicates", "remove duplicates on Customer ID"),
+        ("drop rows with missing values", ""),
+        ("fill missing in Sales with 0 | median | mean | mode", ""),
+        ("drop columns Notes, Payment Status", ""),
+        ("keep columns Region, Sales", ""),
+        ('rename "Order Date" to Date', ""),
+        ('replace "Dhaka " with "Dhaka" in Region', ""),
+        ('split "Full Name" by space into First, Last', ""),
+        ('merge First and Last into "Full Name" with space', ""),
+        ("add column Profit = Sales - Cost", ""),
+        ("add column Segment = if Sales > 50000 then High else Low", ""),
+        ("add column Days = days between Order Date and Delivery Date", ""),
+        ("add column Share = percentage of Sales by Region", ""),
+        ("add column Cumulative = running total of Sales by Order Date", ""),
+        ("add column Rounded = round Sales to 0", ""),
+        ("add column Sales Rank = rank by Sales", ""),
+        ("rank by Sales", 'adds a Rank column (descending; "asc" for lowest first)'),
+        ("round Sales to 2", "rounds a column in place"),
+        ("convert Sales to number", ""),
+        ("sort by sales desc", ""),
+        ("filter region = Dhaka and sales > 1000", ""),
+        ("pivot total sales by region and month", ""),
+    )),
+    ("💾", "OTHER", (
+        ("save as result.xlsx", "save the workbook (Summary + data + results + charts)"),
+        ("export to result.csv", "export the current working table only"),
+        ("undo", "undo the last change"),
+        ("clear results", "forget previous answers"),
+        ("help", "show this list"),
+    )),
+)
 
-  LOOK AT THE DATA
-    summary                      overview, column types and auto insights
-    show columns                 list columns with their detected types
-    show                         preview the first rows
 
-  ASK QUESTIONS
-    total sales by region        sum of a numeric column per group
-    average price per category   mean / median / max / min / count / std
-    sales by month               automatic date grouping (year, quarter, month, week)
-    total sales where region = Dhaka and year = 2024
-    top 5 customers by sales     top / bottom N groups
-    top 10 rows by sales         preview the biggest rows
-    how many rows                row count
+def _build_command_help() -> str:
+    lines = ["Things you can type (plain English, no special syntax needed):", ""]
+    for _icon, title, items in HELP_SECTIONS:
+        lines.append(f"  {title}")
+        for cmd, desc in items:
+            if desc:
+                pad = 28 if len(cmd) < 28 else len(cmd) + 2
+                lines.append(f"    {cmd:<{pad}}{desc}")
+            else:
+                lines.append(f"    {cmd}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
 
-  CHARTS (saved into the Excel report)
-    chart total sales by region
-    chart bar of total sales by region
-    plot line of sales by month
-    pie chart of sales by region
-    chart total sales by region and product   grouped bars (one series per product)
-    chart pivot total sales by region and product
-    histogram of unit price
-    scatter sales vs profit
-    chart it                     chart the previous result (understands pivots &
-                                 multi-column group-bys; multi-series charts)
 
-  DATA QUALITY: FUZZY / NEAR DUPLICATES
-    find fuzzy values            suggested spelling merges for categories (typos)
-    find fuzzy values in City, Region at 90%
-    merge fuzzy values           apply those merges (optionally "in City")
-    find near duplicates         row pairs that match on most columns
-    remove near duplicates       drop them, keeping the most complete row per group
+COMMAND_HELP = _build_command_help()
 
-  TIME & STATISTICS
-    growth of total sales by month          month-over-month growth % (add "yoy" for year-over-year)
-    running total of sales by month         cumulative total over time
-    share of sales by region                each group's share of the total (%)
-    forecast sales by month for next 3 months   linear trend forecast
-    correlation units and sales             Pearson correlation between two numeric columns
 
-  LOOK UP / JOIN ANOTHER FILE OR SHEET
-    join with product_costs.xlsx on Product ID
-    join with prices.csv sheet Sheet1 on Product ID
-    join with Customers on Customer ID        (another sheet of the same workbook)
-    lookup Category, Unit Cost from product_costs.csv by Product ID
+def _norm_help(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text)).strip().casefold()
 
-  ORGANISE / FIX
-    remove duplicates            remove duplicates on Customer ID
-    drop rows with missing values
-    fill missing in Sales with 0 | median | mean | mode
-    drop columns Notes, Payment Status
-    keep columns Region, Sales
-    rename "Order Date" to Date
-    replace "Dhaka " with "Dhaka" in Region
-    split "Full Name" by space into First, Last
-    merge First and Last into "Full Name" with space
-    add column Profit = Sales - Cost
-    add column Segment = if Sales > 50000 then High else Low
-    add column Days = days between Order Date and Delivery Date
-    add column Share = percentage of Sales by Region
-    add column Cumulative = running total of Sales by Order Date
-    add column Rounded = round Sales to 0
-    add column Sales Rank = rank by Sales
-    rank by Sales                adds a Rank column (descending; "asc" for lowest first)
-    round Sales to 2             rounds a column in place
-    convert Sales to number
-    sort by sales desc
-    filter region = Dhaka and sales > 1000
-    pivot total sales by region and month
 
-  OTHER
-    save as result.xlsx          save the workbook (Summary + data + results + charts)
-    export to result.csv         export the current working table only
-    undo                         undo the last change
-    clear results                forget previous answers
-    help                         show this list
-"""
+# Full help lines copied from the cheat sheet / web UI (command + its description) -> command.
+HELP_ALIASES: dict[str, str] = {}
+for _icon, _title, _items in HELP_SECTIONS:
+    for _cmd, _desc in _items:
+        if _desc and "|" not in _cmd:
+            HELP_ALIASES.setdefault(_norm_help(f"{_cmd} {_desc}"), _cmd)
+del _icon, _title, _items, _cmd, _desc
 
 
 # ---------------------------------------------------------------------------
@@ -795,6 +826,12 @@ def parse_command(text: str, df: pd.DataFrame) -> Step:
     t = _strip_polite(t)
     if not t:
         raise ParseError("Please type a command. Type 'help' to see examples.")
+    # A whole help line pasted back (e.g. "summary overview, column types and auto insights")
+    # means the command at the start of that line - never a filter condition.
+    alias = HELP_ALIASES.get(_norm_help(t))
+    if alias is not None and alias.casefold() != t.casefold():
+        t = alias
+        raw = alias
     low = t.casefold()
 
     # ---------------- meta commands -----------------------------------------
@@ -1169,9 +1206,16 @@ def _parse_core(t: str, df: pd.DataFrame, raw: str) -> Step:
             vals = ""
         return _make_agg_step(df, vals or None, m.group("agg"), None, filter_text)
 
-    # a bare condition such as "region = Dhaka"
-    if _COND_RE.match(t) and filter_text is None:
-        return Step("filter", {"condition": t}, raw=raw)
+    # a bare condition such as "region = Dhaka" - only when the left side really is a column,
+    # otherwise ordinary sentences would be misread as filters and fail with a column error
+    mc = _COND_RE.match(t)
+    if mc and filter_text is None:
+        try:
+            resolve_column(df, mc.group("col").strip())
+        except (ColumnNotFound, AmbiguousColumn):
+            pass
+        else:
+            return Step("filter", {"condition": t}, raw=raw)
 
     raise ParseError(
         f"I didn't understand '{raw.strip()}'. Type 'help' to see what I can do, "

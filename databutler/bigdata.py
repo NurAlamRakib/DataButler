@@ -9,8 +9,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
-import tempfile
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -286,44 +284,50 @@ def clean_big_csv(path: str | Path, output_dir: str | Path, *, chunk_rows: int |
         raise IngestError("No usable columns were found in the CSV file.")
     n_src_cols = sample.shape[1]
 
-    tmpdir = Path(tempfile.mkdtemp(prefix="databutler_parts_"))
     counters: dict[str, int] = defaultdict(int)
-    rows_before = 0
     rows_in_parts = 0
-    part_idx = 0
+    chunks_written = 0
     cleaned_csv = output_dir / f"{path.stem}_cleaned.csv"
-    try:
-        def _emit(raw_chunk: pd.DataFrame, is_last: bool) -> None:
-            nonlocal rows_in_parts, part_idx
-            df, c = _process_big_chunk(raw_chunk, plans, is_last=is_last)
-            for k, v in c.items():
-                counters[k] += int(v)
-            if len(df):
-                df.to_parquet(tmpdir / f"part_{part_idx:06d}.parquet", index=False)
-                part_idx += 1
-                rows_in_parts += len(df)
+    con = duckdb.connect()
 
-        reader = pd.read_csv(path, chunksize=chunk_rows, **kwargs)
-        prev: pd.DataFrame | None = None
-        for chunk in reader:
-            if prev is not None:
-                _emit(prev, is_last=False)
-            prev = chunk
+    def _emit(raw_chunk: pd.DataFrame, is_last: bool) -> None:
+        """Clean one chunk and append it straight into the DuckDB table (no pyarrow needed)."""
+        nonlocal rows_in_parts, chunks_written
+        df, c = _process_big_chunk(raw_chunk, plans, is_last=is_last)
+        for k, v in c.items():
+            counters[k] += int(v)
+        if len(df):
+            con.register("__part_df", df)
+            try:
+                if chunks_written == 0:
+                    con.execute("CREATE TABLE cleaned_big AS SELECT * FROM __part_df")
+                else:
+                    con.execute("INSERT INTO cleaned_big SELECT * FROM __part_df")
+            finally:
+                con.unregister("__part_df")
+            chunks_written += 1
+            rows_in_parts += len(df)
+
+    reader = pd.read_csv(path, chunksize=chunk_rows, **kwargs)
+    prev: pd.DataFrame | None = None
+    for chunk in reader:
         if prev is not None:
-            _emit(prev, is_last=True)
-        if part_idx == 0:
-            raise IngestError("No data rows were found in the CSV file.")
+            _emit(prev, is_last=False)
+        prev = chunk
+    if prev is not None:
+        _emit(prev, is_last=True)
+    if chunks_written == 0:
+        raise IngestError("No data rows were found in the CSV file.")
 
-        con = duckdb.connect()
-        glob = str(tmpdir / "part_*.parquet").replace("'", "''")
-        con.execute(f"CREATE TABLE cleaned_big AS SELECT DISTINCT * FROM read_parquet('{glob}')")
-        rows_after = int(_fetch_one(con, "SELECT COUNT(*) FROM cleaned_big")[0])
-        duplicates_removed = max(rows_in_parts - rows_after, 0)
-        csv_sql = str(cleaned_csv).replace("'", "''")
-        con.execute(f"COPY cleaned_big TO '{csv_sql}' (HEADER, DELIMITER ',')")
-        preview_df = con.execute(f"SELECT * FROM cleaned_big LIMIT {BIG_PREVIEW_ROWS}").df()
-    finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
+    # global de-duplication across chunks, then write the cleaned CSV next to the report
+    con.execute("CREATE TABLE cleaned_big_dedup AS SELECT DISTINCT * FROM cleaned_big")
+    con.execute("DROP TABLE cleaned_big")
+    con.execute("ALTER TABLE cleaned_big_dedup RENAME TO cleaned_big")
+    rows_after = int(_fetch_one(con, "SELECT COUNT(*) FROM cleaned_big")[0])
+    duplicates_removed = max(rows_in_parts - rows_after, 0)
+    csv_sql = str(cleaned_csv).replace("'", "''")
+    con.execute(f"COPY cleaned_big TO '{csv_sql}' (HEADER, DELIMITER ',')")
+    preview_df = con.execute(f"SELECT * FROM cleaned_big LIMIT {BIG_PREVIEW_ROWS}").df()
 
     cols = list(preview_df.columns)
     n_cols = len(cols)
@@ -357,7 +361,7 @@ def clean_big_csv(path: str | Path, output_dir: str | Path, *, chunk_rows: int |
     counters_out["date_cols"] = sum(1 for p in plans if p.kind in ("date", "datetime"))
     rep = CleanReport(
         sheet=safe_sheet_name(path.stem, "Data"),
-        rows_before=rows_before if rows_before else counters.get("rows_read", 0),
+        rows_before=counters.get("rows_read", 0),
         cols_before=n_src_cols,
         rows_after=rows_after,
         cols_after=n_cols,
@@ -1108,7 +1112,11 @@ class BigEngine:
         rexpr, _ = _temporal_sql(self.schema, rname, r_t)
         cexpr, _ = _temporal_sql(self.schema, cname, c_t)
         cur = self._cur()
-        inner = f"SELECT {rexpr} AS {qi(rname)}, {cexpr} AS {qi(cname)}, {qi(value)} AS {qi('__val')} FROM {cur}"
+        # DuckDB's PIVOT drops NULL values in the ON column; map them to '(blank)' first (like the pandas path)
+        inner = (
+            f"SELECT {rexpr} AS {qi(rname)}, COALESCE(CAST({cexpr} AS VARCHAR), '(blank)') AS {qi(cname)}, "
+            f"{qi(value)} AS {qi('__val')} FROM {cur}"
+        )
         sql = f"PIVOT ({inner}) ON {qi(cname)} USING {_agg_sql(agg, qi('__val'))} GROUP BY {qi(rname)}"
         df = self.query(sql)
         if df.shape[1] > 1:
@@ -1229,3 +1237,46 @@ class BigEngine:
             f"COUNT(*) FILTER (WHERE {qx} IS NOT NULL AND {qy} IS NOT NULL) FROM {self._cur()}{where}",
         )
         return row[0], int(row[1] or 0), fdesc
+
+    def fuzzy_groups(self, columns: list[str] | None, threshold: float):
+        """Value counts per text column (SQL) clustered with the shared fuzzy matcher."""
+        from . import fuzzy as fz
+
+        schema = self.schema
+        cur = self._cur()
+        targets = list(columns) if columns else [str(c) for c in schema.columns if column_kind(schema[c]) == "text"]
+        groups: list = []
+        notes: list[str] = []
+        for c in targets:
+            if column_kind(schema[c]) != "text":
+                notes.append(f"'{c}' is {column_kind(schema[c])}, not text - skipped")
+                continue
+            q = qi(c)
+            rows = self.query(
+                f"SELECT CAST({q} AS VARCHAR) AS v, COUNT(*) AS n FROM {cur} WHERE {q} IS NOT NULL "
+                f"GROUP BY 1 ORDER BY n DESC LIMIT {fz.MAX_FUZZY_VALUES + 1}"
+            )
+            if len(rows) > fz.MAX_FUZZY_VALUES:
+                notes.append(f"'{c}' has more than {fz.MAX_FUZZY_VALUES:,} distinct values - skipped")
+                continue
+            counts = {str(v): int(n) for v, n in zip(rows["v"], rows["n"])}
+            groups.extend(fz._cluster_counts(c, counts, threshold))
+        return groups, notes
+
+    def apply_fuzzy_groups(self, groups) -> tuple[str, list[str]]:
+        """Rewrite fuzzy variants to their canonical spelling with a CASE expression."""
+        cur = self._cur()
+        by_col: dict[str, list[tuple[str, str, int]]] = {}
+        changes: list[str] = []
+        for g in groups:
+            for variant, n in g.variants:
+                by_col.setdefault(g.column, []).append((variant, g.canonical, int(n)))
+        items: list[str] = []
+        for c, maps in by_col.items():
+            q = qi(c)
+            cases = " ".join(f"WHEN {q} = {ql(variant)} THEN {ql(canon)}" for variant, canon, _ in maps)
+            items.append(f"CASE {cases} ELSE {q} END AS {q}")
+            for variant, canon, n in maps:
+                changes.append(f"{c}: '{variant}' -> '{canon}' ({n} row(s))")
+        view = self.new_view(f"SELECT * REPLACE ({', '.join(items)}) FROM {cur}")
+        return view, changes

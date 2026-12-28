@@ -21,6 +21,7 @@ import streamlit as st  # noqa: E402
 from databutler.clean import fmt_num  # noqa: E402
 from databutler.commands import COMMAND_HELP, CommandError, DataSession, describe_dataframe  # noqa: E402
 from databutler.ingest import IngestError  # noqa: E402
+from databutler.llm import LLMConfig, LLMError, execute_with_ai  # noqa: E402
 
 st.set_page_config(page_title="DataButler - one command data cleaner", page_icon=":bar_chart:", layout="wide")
 
@@ -59,6 +60,7 @@ def _init_state() -> None:
     st.session_state.setdefault("display_name", None)
     st.session_state.setdefault("report_cache", None)
     st.session_state.setdefault("extra_files", [])
+    st.session_state.setdefault("ai_enabled", None)
 
 
 def _load_session(path: Path, *, ident: str, display_name: str, sheet: str | None = None) -> None:
@@ -87,14 +89,27 @@ def _handle_command(text: str) -> None:
         return
     session: DataSession = st.session_state.session
     st.session_state.messages.append({"role": "user", "text": text})
+    results = None
     try:
-        results = session.execute(text)
-        for res in results:
-            st.session_state.messages.append({"role": "assistant", "result": res})
-    except CommandError as exc:
-        st.session_state.messages.append({"role": "assistant", "error": str(exc)})
+        results = session.execute(text)   # deterministic engine first - it stays the source of truth
+    except CommandError as first_exc:
+        cfg = LLMConfig.from_env()
+        ai_on = bool(st.session_state.get("ai_enabled")) and cfg.configured
+        if not ai_on:
+            st.session_state.messages.append({"role": "assistant", "error": str(first_exc)})
+        else:
+            try:
+                results, commands, explanation = execute_with_ai(session, text, cfg)
+                plan = "AI translated your question into: " + "; ".join(commands) + (f"  ({explanation})" if explanation else "")
+                st.session_state.messages.append({"role": "assistant", "plan": plan})
+            except (LLMError, CommandError) as exc:
+                st.session_state.messages.append({"role": "assistant", "error": f"{first_exc}  |  AI assist: {exc}"})
+                results = None
     except Exception as exc:  # never crash the page because of a weird command
         st.session_state.messages.append({"role": "assistant", "error": f"Something went wrong: {exc}"})
+    if results:
+        for res in results:
+            st.session_state.messages.append({"role": "assistant", "result": res})
     st.session_state.report_cache = None
 
 
@@ -191,6 +206,8 @@ def _render_result(res) -> None:
 def _render_message(msg: dict) -> None:
     if "text" in msg:
         st.markdown(msg["text"])
+    elif "plan" in msg:
+        st.info(msg["plan"])
     elif "error" in msg:
         st.error(f"Error: {msg['error']}")
         st.caption("Type 'help' to see examples of what you can ask.")
@@ -330,6 +347,23 @@ def _sidebar() -> None:
                 st.session_state.messages = []
                 st.session_state.serial = int(st.session_state.get("serial", 0)) + 1
                 st.rerun()
+        with st.expander("AI assist (optional LLM)"):
+            ai_cfg = LLMConfig.from_env()
+            if ai_cfg.configured:
+                if st.session_state.get("ai_enabled") is None:
+                    st.session_state.ai_enabled = True
+                st.checkbox(
+                    "Translate free-form questions with an LLM", key="ai_enabled",
+                    help="If the built-in parser does not understand a question, the configured LLM turns it into regular DataButler commands. The deterministic engine validates and executes them.",
+                )
+                st.caption(f"Using {ai_cfg.describe()}")
+            else:
+                st.session_state.ai_enabled = False
+                st.caption(
+                    "Not configured. Set DATABUTLER_LLM_API_KEY (OpenAI / Gemini / Groq / OpenRouter) or "
+                    "DATABUTLER_LLM_BASE_URL (e.g. http://localhost:11434/v1 for Ollama) and restart the app "
+                    "to let an LLM translate free-form questions into commands."
+                )
         with st.expander("What can I type?"):
             st.text(COMMAND_HELP)
 

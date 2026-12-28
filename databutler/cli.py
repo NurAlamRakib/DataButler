@@ -4,8 +4,12 @@
     databutler ask   <file> "<command>"         clean + answer one question (or several, ';' separated)
     databutler run   <file> "<step1>; <step2>"  same as ask, for multi-step instructions
     databutler chat  <file>                     type commands one by one, like a chat
+    databutler watch [folder]                   drop a file in a folder -> automatic Excel report
     databutler ui                               open the point-and-click web app
     databutler commands                         print the command cheat sheet
+
+Add ``--ai`` to ask/run/chat to let a configured LLM translate free-form questions
+into the regular commands (the deterministic engine still executes them).
 """
 
 from __future__ import annotations
@@ -140,6 +144,26 @@ def cmd_clean(args) -> int:
     except (IngestError, Exception) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+    if getattr(args, "fuzzy", False):
+        if session.big:
+            if console is not None:
+                from rich.text import Text
+                console.print(Text("Note: --fuzzy is skipped in big-file mode (run 'merge fuzzy values' per query instead).", style="yellow"))
+        else:
+            from . import fuzzy as fz
+            n_changes = 0
+            for s in session.sheets:
+                new_df, changes, _groups = fz.apply_fuzzy_values(s.df)
+                if changes:
+                    s.df = new_df
+                    s.report.changes.append(
+                        "Fuzzy value merges: " + "; ".join(changes[:10]) + (f" ... (+{len(changes) - 10} more)" if len(changes) > 10 else "")
+                    )
+                    n_changes += len(changes)
+            session.df = session.active.df.copy()
+            if console is not None:
+                from rich.text import Text
+                console.print(Text(f"Fuzzy value merges applied: {n_changes} variant(s) replaced across {len(session.sheets)} sheet(s).", style="cyan"))
     sheets = session.sheets
     active = session.active
     try:
@@ -184,9 +208,53 @@ def cmd_clean(args) -> int:
     return 0
 
 
-def _run_commands(session: DataSession, command: str, console, *, max_rows: int = 15) -> int:
+def _ai_enabled(args) -> bool:
+    """True if --ai was passed or DATABUTLER_AI=1 is set."""
+    from .llm import ai_default_enabled
+    return bool(getattr(args, "ai", False)) or ai_default_enabled()
+
+
+def _ask_with_ai(session: DataSession, text: str, use_ai: bool):
+    """Run a command deterministically; if that fails and AI is enabled, let the LLM translate it first.
+
+    Returns (results, ai_info) where ai_info is None for normal execution or (commands, explanation).
+    Raises CommandError with a combined message if both paths fail.
+    """
     try:
-        results = session.execute(command)
+        return session.execute(text), None
+    except CommandError as exc:
+        if not use_ai:
+            raise
+        from .llm import LLMConfig, LLMError, execute_with_ai
+
+        cfg = LLMConfig.from_env()
+        if not cfg.configured:
+            raise CommandError(
+                f"{exc}  |  AI assist is on but no LLM is configured. Set DATABUTLER_LLM_API_KEY "
+                f"(or OPENAI_API_KEY / GEMINI_API_KEY / GROQ_API_KEY) or DATABUTLER_LLM_BASE_URL=http://localhost:11434/v1 for a local model."
+            ) from exc
+        try:
+            results, commands, explanation = execute_with_ai(session, text, cfg)
+        except LLMError as llm_exc:
+            raise CommandError(f"{exc}  |  AI assist: {llm_exc}") from llm_exc
+        return results, (commands, explanation)
+
+
+def _print_ai_note(console, ai_info) -> None:
+    if not ai_info:
+        return
+    commands, explanation = ai_info
+    note = "AI translated your question into: " + "; ".join(commands) + (f"  ({explanation})" if explanation else "")
+    if console is not None:
+        from rich.text import Text
+        console.print(Text(note, style="italic cyan"))
+    else:
+        print(note)
+
+
+def _run_commands(session: DataSession, command: str, console, *, max_rows: int = 15, use_ai: bool = False) -> int:
+    try:
+        results, ai_info = _ask_with_ai(session, command, use_ai)
     except CommandError as exc:
         if console is not None:
             from rich.text import Text
@@ -194,6 +262,7 @@ def _run_commands(session: DataSession, command: str, console, *, max_rows: int 
         else:
             print(f"Error: {exc}", file=sys.stderr)
         return 1
+    _print_ai_note(console, ai_info)
     for res in results:
         print_result(console, res, max_rows=max_rows)
     return 0
@@ -215,7 +284,7 @@ def cmd_ask(args) -> int:
         if console is not None:
             from rich.text import Text
             console.print(Text(f"\n> {args.command}\n", style="bold yellow"))
-    code = _run_commands(session, args.command, console, max_rows=args.rows)
+    code = _run_commands(session, args.command, console, max_rows=args.rows, use_ai=_ai_enabled(args))
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
         session.save_report(out)
@@ -241,11 +310,17 @@ def cmd_chat(args) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     _print_clean_overview(console, session)
+    use_ai = _ai_enabled(args)
+    ai_banner = ""
+    if use_ai:
+        from .llm import LLMConfig
+        cfg = LLMConfig.from_env()
+        ai_banner = f" AI assist ON ({cfg.describe()})." if cfg.configured else " AI assist is ON but no LLM is configured (set DATABUTLER_LLM_API_KEY or DATABUTLER_LLM_BASE_URL)."
     if console is not None:
         from rich.text import Text
-        console.print(Text("Chat mode. Type a command (e.g. 'total sales by region'), 'help' for the list, 'save' to write Excel, 'quit' to exit.", style="bold"))
+        console.print(Text("Chat mode. Type a command (e.g. 'total sales by region'), or any question if AI assist is on. 'help' for the list, 'save' to write Excel, 'quit' to exit." + ai_banner, style="bold"))
     else:
-        print("Chat mode. Type a command, 'help', 'save', or 'quit'.")
+        print("Chat mode. Type a command, 'help', 'save', or 'quit'." + ai_banner)
     exit_code = 0
     while True:
         try:
@@ -258,7 +333,7 @@ def cmd_chat(args) -> int:
         if line.casefold() in {"quit", "exit", "q", "bye"}:
             break
         try:
-            results = session.execute(line)
+            results, ai_info = _ask_with_ai(session, line, use_ai)
         except CommandError as exc:
             if console is not None:
                 from rich.text import Text
@@ -266,6 +341,7 @@ def cmd_chat(args) -> int:
             else:
                 print(f"Error: {exc}", file=sys.stderr)
             continue
+        _print_ai_note(console, ai_info)
         for res in results:
             print_result(console, res, max_rows=args.rows)
         for res in results:
@@ -285,6 +361,27 @@ def cmd_chat(args) -> int:
         except OSError as exc:
             print(f"Could not save report: {exc}", file=sys.stderr)
     return exit_code
+
+
+def cmd_watch(args) -> int:
+    """Watch a folder: every data file dropped in becomes a cleaned Excel report."""
+    from .watch import DEFAULT_INBOX_NAME, watch_folder
+
+    inbox = Path(args.folder).expanduser().resolve() if args.folder else Path.cwd() / DEFAULT_INBOX_NAME
+    out = Path(args.out).expanduser().resolve() if args.out else None
+    archive = Path(args.archive).expanduser().resolve() if args.archive else None
+
+    def emit(msg: str) -> None:
+        print(msg, flush=True)
+
+    try:
+        watch_folder(
+            inbox, out, archive, interval=args.every, once=args.once, move_processed=not args.keep,
+            auto_charts=not args.no_auto_charts, printer=emit,
+        )
+    except KeyboardInterrupt:
+        print("\nStopped watching.")
+    return 0
 
 
 def cmd_ui(args) -> int:
@@ -325,7 +422,10 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(c)
     c.add_argument("-o", "--out", default=None, help="Output .xlsx (default: <file>_cleaned.xlsx next to the input)")
     c.add_argument("--no-hints", action="store_true", help="Hide the 'next step' hints")
+    c.add_argument("--fuzzy", action="store_true", help="Also merge near-duplicate category spellings (fuzzy values) while cleaning")
     c.set_defaults(func=cmd_clean)
+
+    ai_help = "If the built-in parser fails, let a configured LLM translate the free-form question into commands (also on by default with DATABUTLER_AI=1)"
 
     a = sub.add_parser("ask", help="Clean a file, answer a question, save the Excel report")
     add_common(a)
@@ -333,6 +433,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("-o", "--out", default=None, help="Output report .xlsx (default: <file>_report.xlsx)")
     a.add_argument("--quiet", "-q", action="store_true", help="Skip the cleaning overview")
     a.add_argument("--rows", type=int, default=15, help="Rows shown on screen per table (default 15)")
+    a.add_argument("--ai", action="store_true", help=ai_help)
     a.set_defaults(func=cmd_ask)
 
     r = sub.add_parser("run", help="Run several commands in sequence (separate with ';')")
@@ -341,13 +442,25 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("-o", "--out", default=None, help="Output report .xlsx")
     r.add_argument("--quiet", "-q", action="store_true")
     r.add_argument("--rows", type=int, default=15)
+    r.add_argument("--ai", action="store_true", help=ai_help)
     r.set_defaults(func=cmd_ask)
 
     ch = sub.add_parser("chat", help="Interactive mode: type commands one by one")
     add_common(ch)
     ch.add_argument("-o", "--out", default=None, help="Report path used when saving / exiting")
     ch.add_argument("--rows", type=int, default=15)
+    ch.add_argument("--ai", action="store_true", help=ai_help)
     ch.set_defaults(func=cmd_chat)
+
+    w = sub.add_parser("watch", help="Watch a folder: every data file dropped in is cleaned and turned into an Excel report")
+    w.add_argument("folder", nargs="?", default=None, help="Inbox folder (default: ./DataButler_Inbox)")
+    w.add_argument("--out", default=None, help="Where reports are written (default: <inbox>/_reports)")
+    w.add_argument("--archive", default=None, help="Where processed input files are moved (default: <inbox>/_processed)")
+    w.add_argument("--every", type=float, default=60, help="Seconds between checks (default: 60)")
+    w.add_argument("--once", action="store_true", help="Process the files present now and exit (for Task Scheduler / cron)")
+    w.add_argument("--keep", action="store_true", help="Leave processed input files in the inbox instead of moving them")
+    w.add_argument("--no-auto-charts", action="store_true", help="Skip the default automatic totals/trend/top charts in reports")
+    w.set_defaults(func=cmd_watch)
 
     u = sub.add_parser("ui", help="Open the web app (drag a file, type commands, download the report)")
     u.add_argument("--port", type=int, default=8501)

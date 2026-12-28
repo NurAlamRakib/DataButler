@@ -5,6 +5,8 @@ __pycache__/
 build/
 dist/
 .venv/
+DataButler_Inbox/
+packaging/*.spec
 *.xlsx
 *.csv
 !examples/sample_messy_sales.xlsx

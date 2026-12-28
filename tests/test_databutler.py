@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import io
+import json
+import shutil
 import subprocess
 import sys
+import threading
 import zipfile
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import numpy as np
@@ -16,7 +20,10 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from databutler import bigdata  # noqa: E402
+from databutler import bigdata, cli  # noqa: E402
+from databutler import fuzzy as fz  # noqa: E402
+from databutler import llm  # noqa: E402
+from databutler import watch as watch_mod  # noqa: E402
 from databutler.analyze import (  # noqa: E402
     AmbiguousColumn, AnalysisError, ColumnNotFound, aggregate, apply_filter, forecast_table, growth_table,
     materialize_groups, parse_conditions, parse_group_term, resolve_column,
@@ -658,6 +665,403 @@ def test_growth_and_forecast_helpers_for_quarters_and_weeks():
 
 
 # ---------------------------------------------------------------------------
+# Fuzzy values, near-duplicate rows, multi-series charts
+# ---------------------------------------------------------------------------
+
+def test_fuzzy_similarity_and_value_merging(tmp_path):
+    # punctuation / case / word order / digits guard
+    assert fz.similarity("Dhaka", " dhaka ") == 1.0
+    assert fz.similarity("Premium-Plan", "Plan Premium") == 1.0
+    assert fz.similarity("Zone 1", "Zone 2") == 0.0           # different digits -> never merged
+    assert fz.similarity("Widget A", "Widgt A") >= 0.85
+    assert fz.similarity("Widget A", "Gadget B") < 0.6      # unrelated products stay below the 85% threshold
+
+    p = tmp_path / "cities.csv"
+    p.write_text(
+        "City,Amount\nDhaka,100\nDhaaka,200\nDhaka,150\nSylhet,300\nSylhett,250\nZone 1,10\nZone 2,20\nSylhet,50\n",
+        encoding="utf-8",
+    )
+    s = DataSession(p, output_dir=tmp_path, relative_base=tmp_path)
+    r = s.execute("find fuzzy values")[0]
+    assert r.kind == "table" and list(r.df.columns) == ["Column", "Value", "Rows", "Suggested", "Similarity (%)"]
+    pairs = set(zip(r.df["Value"], r.df["Suggested"]))
+    assert ("Dhaaka", "Dhaka") in pairs and ("Sylhett", "Sylhet") in pairs
+    assert not any("Zone" in v for v in r.df["Value"])      # digit guard
+    assert "merge fuzzy values" in r.message
+    # suggestions are advisory: data is unchanged until merge is requested
+    assert "Dhaaka" in set(s.df["City"])
+
+    r = s.execute("find fuzzy values at 99%")[0]
+    assert r.kind == "text" and "No fuzzy value duplicates" in r.message
+
+    r = s.execute("merge fuzzy values at 90%")[0]
+    assert r.kind == "text" and "Merged 2 value variant(s)" in r.message
+    assert "Dhaaka" not in set(s.df["City"]) and set(s.df["City"]) == {"Dhaka", "Sylhet", "Zone 1", "Zone 2"}
+    assert int((s.df["City"] == "Dhaka").sum()) == 3 and int((s.df["City"] == "Sylhet").sum()) == 3
+
+    # nothing left to merge; undo brings the variant back
+    r = s.execute("merge fuzzy values")[0]
+    assert r.kind == "text" and "nothing changed" in r.message
+    s.execute("undo")
+    assert "Dhaaka" in set(s.df["City"])
+
+    # column filter and threshold validation
+    r = s.execute("find fuzzy values in Amount")[0]
+    assert r.kind == "text" and "not text" in r.message
+    with pytest.raises(CommandError):
+        s.execute("find fuzzy values at 10%")
+    with pytest.raises(CommandError):
+        s.execute("find fuzzy values in NoSuchColumn")
+
+    # parsing: word forms resolved by the fuzzy module (not only by DataSession)
+    df = pd.DataFrame({"City": ["Dhaka", "Dhaaka", "Dhaka", "Khulna", "Khulnaa"]})
+    work, changes, groups = fz.apply_fuzzy_values(df, columns=["City"], threshold=0.85)
+    assert len(groups) == 2 and len(changes) == 2
+    assert set(work["City"]) == {"Dhaka", "Khulna"}
+
+
+def test_find_and_remove_near_duplicate_rows(tmp_path):
+    p = tmp_path / "near_dup.csv"
+    p.write_text(
+        "Name,City,Email,Status,Amount\n"
+        "Rahim Uddin,Dhaka,rahim@x.com,Paid,100\n"
+        "Rahim Uddin,Dhaka,rahim@x.com,Paid,105\n"
+        "Karim Ahmed,Sylhet,karim@x.com,Paid,200\n"
+        "Rahim Uddin,Dhaka,rahim@x.com,Paid,120\n",
+        encoding="utf-8",
+    )
+    s = DataSession(p, output_dir=tmp_path, relative_base=tmp_path)
+    r = s.execute("find near duplicates")[0]
+    assert r.kind == "table" and list(r.df.columns) == ["Row A", "Row B", "Match (%)", "Differs in"]
+    assert len(r.df) == 3
+    assert r.df[["Row A", "Row B"]].values.tolist() == [[1, 2], [1, 4], [2, 4]]
+    assert r.df["Match (%)"].tolist() == [80.0, 80.0, 80.0]
+    assert set(r.df["Differs in"]) == {"Amount"}
+    assert "3 similar row pair(s)" in r.message
+
+    r = s.execute("find near duplicates at 95%")[0]
+    assert r.kind == "text" and "No near-duplicate rows" in r.message
+
+    r = s.execute("remove near duplicates")[0]
+    assert r.kind == "table" and list(r.df.columns)[:2] == ["Row", "Name"]
+    assert r.df["Row"].tolist() == [2, 4]                 # removed rows (1-based)
+    assert "Removed 2 near-duplicate row(s)" in r.message and "kept row 1" in r.message
+    assert len(s.df) == 2 and s.df["Amount"].tolist() == [100.0, 200.0]
+
+    s.execute("undo")
+    assert len(s.df) == 4
+    r = s.execute("remove near duplicates at 95%")[0]
+    assert r.kind == "text" and "nothing removed" in r.message and len(s.df) == 4
+
+
+def test_multi_group_and_pivot_charts(tmp_path):
+    s = _session(tmp_path)
+    r = s.execute("chart total amount by region and product")[0]
+    assert r.kind == "chart" and r.chart["type"] == "column" and r.chart["x"] == "REGION"
+    assert set(r.chart["series"]) == {"Basic Plan", "Gadget B", "Premium Plan", "Service C", "Widget A"}
+    assert r.df.shape == (6, 6) and r.df.columns[0] == "REGION"
+    assert "one series per Product" in r.message
+
+    # flat multi-group table first, then 'chart it' pivots it automatically
+    r = s.execute("total amount by region and product")[0]
+    assert r.kind == "table" and r.df.shape == (25, 3)
+    r = s.execute("chart it")[0]
+    assert r.kind == "chart" and r.df.shape == (6, 6) and len(r.chart["series"]) == 5
+    assert "pivoted" in r.message
+
+    # direct pivot charts and 'chart it' after a pivot
+    r = s.execute("chart pivot total amount by region and product")[0]
+    assert r.kind == "chart" and len(r.chart["series"]) == 5 and r.df.shape == (6, 6)
+    s.execute("pivot total amount by region and product")
+    r = s.execute("chart it")[0]
+    assert r.kind == "chart" and r.chart["type"] == "column" and len(r.chart["series"]) == 5
+
+    # pivot keeps blank labels as '(blank)' (not 'nan') and charts them
+    r = s.execute("chart bar pivot total amount by region and payment status")[0]
+    assert any(c.endswith("(blank)") for c in r.df.columns)
+    assert not any(str(c).lower().endswith("nan") for c in r.df.columns)
+
+    # pie charts refuse several series instead of silently plotting only one
+    with pytest.raises(CommandError):
+        s.execute("pie chart pivot total amount by region and product")
+
+    # multi-value group-by -> multi-series column chart (never an automatic pie)
+    r = s.execute("chart total amount and units by region")[0]
+    assert r.kind == "chart" and r.chart["type"] == "column"
+    assert r.chart["series"] == ["Total Amount", "Total Units"]
+    with pytest.raises(CommandError):
+        s.execute("pie chart total amount and units by region")
+
+    # single-series auto charts still work as before
+    r = s.execute("pie chart total amount by payment status")[0]
+    assert r.chart["type"] == "pie"
+    # 'chart it' uses the right series for growth / forecast results
+    s.execute("growth of total amount by month")
+    r = s.execute("chart it")[0]
+    assert r.chart["type"] == "line" and r.chart["series"] == ["Growth (%)"]
+    s.execute("forecast total amount by month for next 2 months")
+    r = s.execute("chart it")[0]
+    assert r.chart["series"] == ["Actual", "Forecast"]
+
+    # Excel report gets real multi-series native charts
+    out = tmp_path / "charts.xlsx"
+    s.save_report(out)
+    from openpyxl import load_workbook
+
+    wb = load_workbook(out, data_only=True)
+    matches = [n for n in wb.sheetnames if n.startswith("Total Amount by REGION and")]
+    assert len(matches) >= 2, wb.sheetnames          # one sheet per chart request, unique names (31-char Excel limit)
+    grouped = wb[matches[0]]
+    assert len(grouped._charts) == 1
+    assert len(grouped._charts[0].ser) == 5
+    assert sum(len(wb[n]._charts) for n in matches) >= 2
+    # the report summary references the generated result sheets
+    summary_text = " ".join(str(c.value) for row in wb["Summary"].iter_rows() for c in row if c.value is not None)
+    assert "Total Amount by REGION and Product" in summary_text
+
+
+# ---------------------------------------------------------------------------
+# LLM front-end (mocked - no network or API key needed)
+# ---------------------------------------------------------------------------
+
+_LLM_ENV = ("DATABUTLER_LLM_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GROQ_API_KEY",
+            "OPENROUTER_API_KEY", "MISTRAL_API_KEY", "DATABUTLER_LLM_BASE_URL", "OPENAI_BASE_URL",
+            "DATABUTLER_LLM_MODEL", "DATABUTLER_AI")
+
+
+def _clear_llm_env(monkeypatch):
+    for k in _LLM_ENV:
+        monkeypatch.delenv(k, raising=False)
+
+
+def test_llm_config_from_env(monkeypatch):
+    _clear_llm_env(monkeypatch)
+    assert llm.LLMConfig.from_env().configured is False
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    cfg = llm.LLMConfig.from_env()
+    assert cfg.configured and cfg.base_url == "https://api.openai.com/v1" and cfg.model == "gpt-4o-mini"
+
+    monkeypatch.delenv("OPENAI_API_KEY")
+    monkeypatch.setenv("GEMINI_API_KEY", "g-test")
+    cfg = llm.LLMConfig.from_env()
+    assert cfg.configured and "generativelanguage.googleapis.com" in cfg.base_url and "gemini" in cfg.model
+    monkeypatch.setenv("DATABUTLER_LLM_MODEL", "gemini-2.5-flash")
+    assert llm.LLMConfig.from_env().model == "gemini-2.5-flash"
+
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setenv("DATABUTLER_LLM_BASE_URL", "http://localhost:11434/v1")
+    cfg = llm.LLMConfig.from_env()
+    assert cfg.configured and cfg.is_local and cfg.api_key is None
+
+    monkeypatch.setenv("DATABUTLER_LLM_BASE_URL", "https://my-proxy.example.com/v1")
+    assert llm.LLMConfig.from_env().configured is False      # cloud endpoint without key -> not configured
+
+
+def test_llm_plan_parsing_and_schema_prompt(tmp_path):
+    cmds, expl = llm.parse_llm_plan('```json\n{"commands": ["total amount by region", "chart it"], "explanation": "Totals."}\n```')
+    assert cmds == ["total amount by region", "chart it"] and expl == "Totals."
+    cmds, _ = llm.parse_llm_plan('{"commands": "total amount by region; chart it"}')
+    assert cmds == ["total amount by region", "chart it"]
+    cmds, _ = llm.parse_llm_plan('["share of total amount by region"]')
+    assert cmds == ["share of total amount by region"]
+    cmds, _ = llm.parse_llm_plan('Answer:\n- total amount by region\n- chart it')
+    assert cmds == ["total amount by region", "chart it"]
+    with pytest.raises(llm.LLMError):
+        llm.parse_llm_plan("   ")
+
+    df = _session(tmp_path).df
+    schema = llm.schema_summary(df)
+    assert "Table: 118 rows x 8 columns" in schema
+    assert '"Total Amount" (number)' in schema and '"Order Date"' in schema and '"REGION" (text)' in schema
+    msgs = llm.build_messages("how much did each city sell?", df)
+    assert msgs[0]["role"] == "system" and "how much did each city sell?" in msgs[1]["content"]
+    assert "Total Amount" in msgs[1]["content"] and "SUPPORTED COMMANDS" in msgs[0]["content"]
+
+
+def test_llm_translate_and_execute_with_mock_chat(tmp_path):
+    s = _session(tmp_path)
+    calls: list[list[dict[str, str]]] = []
+
+    def fake_chat(messages):
+        calls.append(messages)
+        if len(calls) == 1:
+            return '{"commands": ["show my profit by city"], "explanation": "wrong"}'
+        return '{"commands": ["total Total Amount by REGION", "chart it"], "explanation": "Totals by region with a chart."}'
+
+    results, cmds, expl = llm.execute_with_ai(s, "how much did each region sell?", chat_fn=fake_chat)
+    assert cmds == ["total Total Amount by REGION", "chart it"] and expl == "Totals by region with a chart."
+    assert len(calls) == 2                                     # first invalid plan was repaired
+    assert "failed validation" in calls[1][-1]["content"]
+    assert results[0].kind == "table" and len(results[0].df) == 6
+    assert results[1].kind == "chart" and results[1].chart
+    assert [r.kind for r in s.results] == ["table", "chart"]    # real engine executed the plan
+
+    # a question the deterministic parser does NOT understand
+    with pytest.raises(CommandError):
+        s.execute("how much did each region sell?")
+
+    # translation that never becomes valid raises LLMError after the repair attempt
+    bad_calls = {"n": 0}
+
+    def always_bad(messages):
+        bad_calls["n"] += 1
+        return '{"commands": ["show my profit by city"]}'
+
+    with pytest.raises(llm.LLMError):
+        llm.translate_to_commands("how much did each region sell?", s.df, chat_fn=always_bad, max_repair=1)
+    assert bad_calls["n"] == 2
+
+
+def test_llm_http_path_with_local_server(tmp_path, monkeypatch):
+    _clear_llm_env(monkeypatch)
+    state = {"reply": {"commands": ["share of Total Amount by Product"], "explanation": "Share."}, "status": 200, "requests": []}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(n))
+            state["requests"].append({"path": self.path, "body": body, "auth": self.headers.get("Authorization")})
+            if state["status"] != 200:
+                out = json.dumps({"error": {"message": "bad key"}}).encode()
+                self.send_response(state["status"])
+            else:
+                out = json.dumps({"choices": [{"message": {"content": json.dumps(state["reply"])}}]}).encode()
+                self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("DATABUTLER_LLM_BASE_URL", f"http://127.0.0.1:{port}/v1")
+        monkeypatch.setenv("DATABUTLER_LLM_MODEL", "test-model")
+        s = _session(tmp_path)
+        results, cmds, expl = llm.execute_with_ai(s, "which product contributes the most to sales?")
+        assert cmds == ["share of Total Amount by Product"] and results[0].kind == "table"
+        assert "Share (%)" in results[0].df.columns
+        req = state["requests"][0]
+        assert req["path"] == "/v1/chat/completions" and req["body"]["model"] == "test-model"
+        assert req["auth"] is None                                  # local endpoint -> no key sent
+
+        state["status"] = 401
+        with pytest.raises(llm.LLMError) as err:
+            llm.translate_to_commands("anything", s.df)
+        assert "HTTP 401" in str(err.value)
+    finally:
+        server.shutdown()
+
+
+def test_cli_ai_fallback(tmp_path, monkeypatch, capsys):
+    _clear_llm_env(monkeypatch)
+    s = _session(tmp_path)
+    question = "how much money did every region make?"
+    with pytest.raises(CommandError):
+        cli._ask_with_ai(s, question, use_ai=False)
+
+    monkeypatch.setenv("DATABUTLER_LLM_BASE_URL", "http://localhost:9/v1")   # configured but unreachable
+    with pytest.raises(CommandError) as err:
+        cli._ask_with_ai(s, question, use_ai=True)
+    assert "AI assist" in str(err.value)
+
+    _clear_llm_env(monkeypatch)
+    with pytest.raises(CommandError) as err:
+        cli._ask_with_ai(s, question, use_ai=True)
+    assert "no LLM is configured" in str(err.value)
+
+    cfg = llm.LLMConfig(api_key="x", base_url="https://example.invalid/v1", model="m")
+    monkeypatch.setattr(llm.LLMConfig, "from_env", classmethod(lambda cls: cfg))
+    monkeypatch.setattr(llm, "execute_with_ai", lambda session, text, config=None, chat_fn=None: (
+        session.execute("total Total Amount by REGION"), ["total Total Amount by REGION"], "Totals by region."
+    ))
+    results, ai_info = cli._ask_with_ai(s, question, use_ai=True)
+    assert ai_info == (["total Total Amount by REGION"], "Totals by region.") and len(results) == 1
+    cli._print_ai_note(None, ai_info)
+    assert "AI translated your question into: total Total Amount by REGION" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# Folder watcher ("drop a file in this folder and get a report")
+# ---------------------------------------------------------------------------
+
+def test_watch_inbox_processing(tmp_path):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    shutil.copy(SAMPLE_CSV, inbox / "orders.csv")
+    shutil.copy(SAMPLE_XLSX, inbox / "sales.xlsx")
+    (inbox / "broken.xlsx").write_text("this is not a real workbook", encoding="utf-8")
+    (inbox / "readme.txt").write_text("just some notes, not a data table", encoding="utf-8")
+    (inbox / "ignore.pdf").write_bytes(b"%PDF-1.4")
+
+    first = watch_mod.process_inbox(inbox)
+    by_name = {r.source.name: r for r in first}
+    assert set(by_name) == {"orders.csv", "sales.xlsx", "broken.xlsx", "readme.txt"}
+    assert by_name["orders.csv"].status == "ok" and by_name["orders.csv"].report.name == "orders_report.xlsx"
+    assert by_name["sales.xlsx"].status == "ok" and by_name["sales.xlsx"].report.exists()
+    assert len(by_name["sales.xlsx"].analyses) >= 2
+    assert by_name["broken.xlsx"].status == "error" and "zip" in by_name["broken.xlsx"].message.lower() or "workbook" in by_name["broken.xlsx"].message.lower()
+    assert by_name["readme.txt"].status == "error" and "No data table" in by_name["readme.txt"].message
+
+    reports = inbox / "_reports"
+    assert sorted(p.name for p in reports.iterdir()) == ["orders_report.xlsx", "sales_report.xlsx"]
+    processed = inbox / "_processed"
+    assert sorted(p.name for p in processed.iterdir()) == ["orders.csv", "sales.xlsx"]
+    failed = inbox / "_failed"
+    assert (failed / "broken.xlsx").exists() and (failed / "broken_ERROR.txt").exists()
+    assert (failed / "readme_ERROR.txt").exists()
+    assert (inbox / "ignore.pdf").exists()                     # unsupported files are left alone
+
+    # the automatic report contains the default analyses and native charts
+    from openpyxl import load_workbook
+
+    wb = load_workbook(reports / "sales_report.xlsx", data_only=True)
+    assert wb.sheetnames[:2] == ["Summary", "Cleaned Data"]
+    assert len(wb.sheetnames) >= 5
+    charts = sum(len(ws._charts) for ws in wb.worksheets)
+    assert charts >= 2
+    summary_text = " ".join(str(c.value) for row in wb["Summary"].iter_rows() for c in row if c.value is not None)
+    assert "Answers & results" in summary_text and "chart Total Amount by" in summary_text
+
+    # second pass: nothing new to do
+    assert watch_mod.process_inbox(inbox) == []
+
+
+def test_watch_keep_originals_and_watch_once(tmp_path, capsys):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    shutil.copy(SAMPLE_CSV, inbox / "orders.csv")
+    out = tmp_path / "reports_out"
+
+    lines: list[str] = []
+    done = watch_mod.watch_folder(inbox, out, archive_dir=tmp_path / "archive", once=True, move_processed=False, printer=lines.append)
+    assert len(done) == 1 and done[0].status == "ok" and (inbox / "orders.csv").exists()
+    assert (out / "orders_report.xlsx").exists()
+    assert any("[OK] orders.csv" in ln for ln in lines)
+
+    # with --keep the original stays, so a second pass creates a timestamped report instead of overwriting
+    done2 = watch_mod.watch_folder(inbox, out, archive_dir=tmp_path / "archive", once=True, move_processed=False, printer=lambda m: None)
+    assert len(done2) == 1 and done2[0].report != done[0].report and done2[0].report.exists()
+
+    # empty inbox reports "No new files found."
+    empty = tmp_path / "empty_inbox"
+    empty.mkdir()
+    msgs: list[str] = []
+    assert watch_mod.watch_folder(empty, once=True, printer=msgs.append) == []
+    assert any("No new files found" in m for m in msgs)
+
+    # default analyses list is sensible for the demo workbook
+    s = _session(tmp_path)
+    cmds = watch_mod.default_analyses(s.df)
+    assert len(cmds) >= 3 and any(c.startswith("chart ") for c in cmds)
+
+
+# ---------------------------------------------------------------------------
 # Big-file mode (chunked cleaning + DuckDB)
 # ---------------------------------------------------------------------------
 
@@ -875,6 +1279,54 @@ def test_big_mode_lookups_columns_and_analytics(tmp_path, big_csv, monkeypatch):
     assert r.kind == "chart" and r.chart["series"] == ["Share (%)"]
 
 
+def test_big_mode_fuzzy_values_and_multi_group_charts(tmp_path, monkeypatch):
+    monkeypatch.setattr(bigdata, "BIG_CHUNK_ROWS", 60)
+    monkeypatch.setattr(bigdata, "BIG_SAMPLE_ROWS", 40)
+    p = tmp_path / "big_fuzzy.csv"
+    lines = ["Product,Region,Amount"]
+    for i in range(150):
+        prod = "Widget A" if i % 2 == 0 else "Widgt A"
+        reg = "Dhaka" if i % 3 else "Sylhet"
+        lines.append(f"{prod},{reg},{10 + i}")
+    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    out = tmp_path / "out"
+    out.mkdir()
+    s = DataSession(p, force_big=True, output_dir=out, relative_base=out)
+    ps = DataSession(p, force_big=False, output_dir=out, relative_base=out)
+    assert s.big and s.active.report.rows_after == 150
+
+    # multi-series charts from multi-column group-by / pivot (before merging the typo)
+    rb = s.execute("chart total Amount by region and product")[0]
+    rp = ps.execute("chart total Amount by region and product")[0]
+    assert rb.kind == "chart" and rb.chart["type"] == "column" and rb.chart["x"] == "Region"
+    assert rb.chart["series"] == rp.chart["series"] and set(rb.chart["series"]) == {"Widgt A", "Widget A"}
+    assert rb.df.shape == rp.df.shape == (2, 3)
+    rb2 = s.execute("chart pivot total Amount by region and product")[0]
+    assert rb2.kind == "chart" and len(rb2.df.columns) == 3 and len(rb2.chart["series"]) == 2
+    s.execute("pivot total Amount by region and product")
+    rb3 = s.execute("chart it")[0]
+    assert rb3.kind == "chart" and len(rb3.chart["series"]) == 2
+
+    # fuzzy value suggestions work on the big-file SQL engine and match pandas
+    rb, rp = s.execute("find fuzzy values")[0], ps.execute("find fuzzy values")[0]
+    assert rb.kind == "table" == rp.kind
+    assert set(zip(rb.df["Value"], rb.df["Suggested"])) == {("Widgt A", "Widget A")}
+    assert rb.df.iloc[0]["Rows"] == 75 and rb.df.iloc[0]["Suggested"] == "Widget A"
+    assert rb.df.sort_values("Value").reset_index(drop=True)["Rows"].tolist() == rp.df.sort_values("Value").reset_index(drop=True)["Rows"].tolist()
+
+    rb, rp = s.execute("merge fuzzy values in product")[0], ps.execute("merge fuzzy values in product")[0]
+    assert "Merged 1 value variant(s)" in rb.message and "Merged 1 value variant(s)" in rp.message
+    rb, rp = s.execute("count by product")[0], ps.execute("count by product")[0]
+    assert rb.df.set_index("Product")["Count"].to_dict() == {"Widget A": 150}
+    assert rb.df.set_index("Product")["Count"].to_dict() == rp.df.set_index("Product")["Count"].to_dict()
+    assert s.execute("find fuzzy values")[0].kind == "text"
+
+    # near-duplicate row detection is explicitly not available in big-file mode
+    with pytest.raises(CommandError) as err:
+        s.execute("find near duplicates")
+    assert "not available in big-file mode" in str(err.value)
+
+
 def test_big_mode_errors_are_friendly(tmp_path, big_csv, monkeypatch):
     path, _n = big_csv
     monkeypatch.setattr(bigdata, "BIG_CHUNK_ROWS", 3000)
@@ -895,7 +1347,8 @@ def test_big_mode_errors_are_friendly(tmp_path, big_csv, monkeypatch):
 # Web UI smoke test
 # ---------------------------------------------------------------------------
 
-def test_streamlit_ui_smoke():
+def test_streamlit_ui_smoke(monkeypatch):
+    _clear_llm_env(monkeypatch)   # keep the UI test deterministic: AI assist stays off (no LLM configured)
     from streamlit.testing.v1 import AppTest
 
     at = AppTest.from_file(str(ROOT / "databutler" / "ui.py"), default_timeout=120)

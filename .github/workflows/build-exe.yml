@@ -1,0 +1,53 @@
+name: build-exe
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "pandas>=2.0,<3.0" "numpy>=1.24,<3.0" openpyxl xlsxwriter python-dateutil rich "duckdb>=1.0" pyinstaller pytest
+
+      - name: Run test suite before packaging
+        run: |
+          pip install "streamlit>=1.30" "matplotlib>=3.7" "pyarrow>=14.0" "xlrd>=2.0"
+          python -m pytest -q
+
+      - name: Build DataButler.exe
+        run: python scripts/build_exe.py
+
+      - name: Smoke test the executable
+        run: |
+          dist\DataButler.exe --version
+          dist\DataButler.exe ask examples\sample_messy_sales.xlsx "total amount by region; chart total amount by region and product" -q --rows 3 -o exe_smoke.xlsx
+          if (-not (Test-Path exe_smoke.xlsx)) { throw "exe did not create a report" }
+        shell: pwsh
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DataButler-windows-exe
+          path: dist/DataButler.exe
+          if-no-files-found: error
+
+      - name: Attach to GitHub release (on version tags)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/DataButler.exe

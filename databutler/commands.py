@@ -24,6 +24,7 @@ import numpy as np
 import pandas as pd
 
 from . import analyze as an
+from . import fuzzy as fz
 from .analyze import (
     AGG_LABEL, AmbiguousColumn, AnalysisError, ColumnNotFound, _COND_RE, agg_column_name, aggregate, apply_filter,
     correlation_label, date_part_series, forecast_table, growth_table, histogram, make_chart, normalize_join_key,
@@ -65,6 +66,8 @@ class CommandResult:
     message: str = ""
     chart: dict[str, Any] | None = None
     command: str = ""
+    chart_series: list[str] | None = None     # which columns 'chart it' should plot
+    chart_hint: dict[str, Any] | None = None  # e.g. {"type": "multi_group", "groups": [...]}
 
 
 COMMAND_HELP = """\
@@ -89,9 +92,19 @@ Things you can type (plain English, no special syntax needed):
     chart bar of total sales by region
     plot line of sales by month
     pie chart of sales by region
+    chart total sales by region and product   grouped bars (one series per product)
+    chart pivot total sales by region and product
     histogram of unit price
     scatter sales vs profit
-    chart it                     chart the previous result
+    chart it                     chart the previous result (understands pivots &
+                                 multi-column group-bys; multi-series charts)
+
+  DATA QUALITY: FUZZY / NEAR DUPLICATES
+    find fuzzy values            suggested spelling merges for categories (typos)
+    find fuzzy values in City, Region at 90%
+    merge fuzzy values           apply those merges (optionally "in City")
+    find near duplicates         row pairs that match on most columns
+    remove near duplicates       drop them, keeping the most complete row per group
 
   TIME & STATISTICS
     growth of total sales by month          month-over-month growth % (add "yoy" for year-over-year)
@@ -212,61 +225,65 @@ def split_steps(text: str) -> list[str]:
 # Column / term resolution used by the parser
 # ---------------------------------------------------------------------------
 
+def _has_list_separator(phrase: str) -> bool:
+    return bool(re.search(r",|&|\band\b", phrase, flags=re.I))
+
+
 def _resolve_column_list(df: pd.DataFrame, phrase: str) -> list[str]:
+    """Resolve a single column or a list like 'Region, Product' / 'First and Last'."""
     p = phrase.strip()
-    if "," not in p:
-        try:
-            return [resolve_column(df, p)]
-        except AmbiguousColumn:
-            pass
-        except ColumnNotFound:
-            pass
-    parts = _split_and_list(p)
-    cols: list[str] = []
-    for part in parts:
-        c = resolve_column(df, part)
-        if c not in cols:
-            cols.append(c)
-    if not cols:
-        raise ColumnNotFound(f"No columns found in '{phrase}'.")
-    return cols
+    if _has_list_separator(p):
+        parts = _split_and_list(p)
+        if len(parts) > 1:
+            try:
+                cols: list[str] = []
+                for part in parts:
+                    c = resolve_column(df, part)
+                    if c not in cols:
+                        cols.append(c)
+                return cols
+            except (AmbiguousColumn, ColumnNotFound) as split_err:
+                # not a list after all - maybe one column literally contains "and"/"&"/","
+                try:
+                    return [resolve_column(df, p)]
+                except (AmbiguousColumn, ColumnNotFound):
+                    raise split_err
+    return [resolve_column(df, p)]
 
 
 def _resolve_value_cols(df: pd.DataFrame, phrase: str) -> list[str]:
     p = re.sub(r"^(?:the\s+)", "", phrase.strip(), flags=re.I)
-    if "," not in p:
-        try:
-            return [resolve_column(df, p)]
-        except AmbiguousColumn:
-            parts = _split_and_list(p)
-            if len(parts) == 1:
-                raise
-        except ColumnNotFound:
-            parts = _split_and_list(p)
-            if len(parts) == 1:
-                raise
-    else:
+    if _has_list_separator(p):
         parts = _split_and_list(p)
-    cols: list[str] = []
-    for part in parts:
-        c = resolve_column(df, part)
-        if c not in cols:
-            cols.append(c)
-    return cols
+        if len(parts) > 1:
+            try:
+                cols: list[str] = []
+                for part in parts:
+                    for c in _resolve_value_cols(df, part):
+                        if c not in cols:
+                            cols.append(c)
+                return cols
+            except (AmbiguousColumn, ColumnNotFound) as split_err:
+                try:
+                    return [resolve_column(df, p)]
+                except (AmbiguousColumn, ColumnNotFound):
+                    raise split_err
+    return [resolve_column(df, p)]
 
 
 def _resolve_group_terms(df: pd.DataFrame, phrase: str) -> list[tuple[str, pd.Series, bool]]:
     p = phrase.strip()
-    try:
-        return [parse_group_term(df, p)]
-    except AmbiguousColumn:
-        pass
-    except ColumnNotFound:
-        pass
-    parts = _split_and_list(p)
-    if len(parts) <= 1:
-        return [parse_group_term(df, p)]
-    return [parse_group_term(df, part) for part in parts]
+    if _has_list_separator(p):
+        parts = _split_and_list(p)
+        if len(parts) > 1:
+            try:
+                return [parse_group_term(df, part) for part in parts]
+            except (AmbiguousColumn, ColumnNotFound) as split_err:
+                try:
+                    return [parse_group_term(df, p)]
+                except (AmbiguousColumn, ColumnNotFound):
+                    raise split_err
+    return [parse_group_term(df, p)]
 
 
 # ---------------------------------------------------------------------------
@@ -711,6 +728,35 @@ _RE_FORECAST = re.compile(
     re.I,
 )
 
+# --- fuzzy value matching & near-duplicate rows -----------------------------
+_RE_FUZZY_VALUES = re.compile(
+    r"^(?:(?P<verb>find|show|check|list|suggest|detect|merge|fix|apply|auto[\s-]?correct)\s+)?"
+    r"(?:fuzzy|near[\s-]duplicate|similar)\s+(?:(?:category|text)\s+)?(?:values?|categor(?:y|ies)|labels?|texts?)"
+    r"(?:\s+(?:in|for|on)\s+(?P<cols>.+?))?"
+    r"(?:\s+(?:at|with|threshold|above)\s+(?P<th>\d+(?:\.\d+)?)\s*%?)?$",
+    re.I,
+)
+_RE_NEAR_DUP = re.compile(
+    r"^(?:(?P<verb>find|show|check|list|detect|remove|drop|delete|merge|fix)\s+)?"
+    r"(?:near|almost|approximate)[\s-]+duplicates?(?:\s+rows?)?"
+    r"(?:\s+(?:at|with|threshold|above)\s+(?P<th>\d+(?:\.\d+)?)\s*%?)?$",
+    re.I,
+)
+
+
+def _parse_threshold(raw: str | None, default: float) -> float:
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ParseError(f"'{raw}' is not a valid similarity threshold.") from exc
+    if val > 1.0:
+        val = val / 100.0
+    if not 0.5 <= val <= 1.0:
+        raise ParseError("The similarity threshold must be between 50% and 100% (e.g. 'at 90%').")
+    return val
+
 
 def _strip_chart_rest(rest: str) -> str:
     r = rest.strip()
@@ -803,7 +849,7 @@ def parse_command(text: str, df: pd.DataFrame) -> Step:
 
     step = _parse_core(t, df, raw)
     if want_chart is not None:
-        if step.action in {"aggregate", "scalar", "growth", "running_total", "share", "forecast"}:
+        if step.action in {"aggregate", "scalar", "growth", "running_total", "share", "forecast", "pivot"}:
             step.chart = want_chart
         elif step.action == "histogram":
             step.chart = step.chart or "column"
@@ -829,6 +875,23 @@ def _parse_core(t: str, df: pd.DataFrame, raw: str) -> Step:
         cols_phrase = m.group("cols")
         cols = _resolve_column_list(df, cols_phrase) if cols_phrase else None
         return Step("dropna", {"columns": cols}, raw=raw)
+    # ---------------- fuzzy value matching & near-duplicate rows ----------------
+    m = _RE_FUZZY_VALUES.match(t)
+    if m:
+        gd = m.groupdict()
+        apply_merge = (gd.get("verb") or "find").casefold() in {"merge", "fix", "apply", "autocorrect", "auto-correct", "auto correct"}
+        cols_phrase = gd.get("cols")
+        cols = _resolve_column_list(df, cols_phrase) if cols_phrase and cols_phrase.strip() else None
+        th = _parse_threshold(gd.get("th"), fz.DEFAULT_VALUE_THRESHOLD)
+        return Step("fuzzy_values", {"columns": cols, "threshold": th, "apply": apply_merge}, raw=raw)
+    m = _RE_NEAR_DUP.match(t)
+    if m:
+        gd = m.groupdict()
+        verb = (gd.get("verb") or "find").casefold()
+        remove_rows = verb in {"remove", "drop", "delete", "merge", "fix"}
+        th = _parse_threshold(gd.get("th"), fz.DEFAULT_ROW_THRESHOLD)
+        return Step("near_dups", {"threshold": th, "remove": remove_rows}, raw=raw)
+
     m = _RE_DEDUPE.match(t)
     if m:
         cols_phrase = m.group("cols")
@@ -1349,6 +1412,10 @@ class DataSession:
             return self._exec_correlation(step)
         if action == "forecast":
             return self._exec_forecast(step)
+        if action == "fuzzy_values":
+            return self._exec_fuzzy_values(step)
+        if action == "near_dups":
+            return self._exec_near_dups(step)
         if action == "pivot":
             return self._exec_pivot(step)
         if action == "summary":
@@ -1374,17 +1441,31 @@ class DataSession:
     def _with_chart(self, table: pd.DataFrame, title: str, chart_req: str | None, *,
                     temporal: bool = False, group_name: str | None = None,
                     series: list[str] | None = None) -> tuple[pd.DataFrame, dict[str, Any]]:
+        """Attach a chart to a result table.
+
+        Auto mode prevents misleading charts: several numeric series are never squeezed
+        into an automatic pie chart, and stacked "other" columns are never plotted by accident.
+        """
+        if table is None or len(table) == 0:
+            raise CommandError("There is nothing to chart - the result is empty.")
+        xcol = group_name if group_name and group_name in table.columns else str(table.columns[0])
+        numeric_cols = [c for c in table.columns if c != xcol and pd.api.types.is_numeric_dtype(table[c])]
+        ser = [c for c in (series or numeric_cols) if c in table.columns]
+        if not ser:
+            raise CommandError("To make a chart I need a numeric column to plot next to a category column.")
         ctype = _chart_kind(chart_req, temporal=temporal, nrows=len(table))
+        req = (chart_req or "auto").casefold()
         if ctype in {"pie", "doughnut"}:
-            if len(table.columns) < 2:
-                raise CommandError("Pie charts need a category column and a numeric column.")
-            xcol = group_name if group_name and group_name in table.columns else str(table.columns[0])
-            ycols = list(series) if series else [c for c in table.columns if c != xcol]
-            if not ycols:
-                raise CommandError("Pie charts need a numeric column to show.")
-            table = pie_reduce(table, xcol, ycols[0])
-            series = [ycols[0]]
-        chart = make_chart(table, ctype, title=title, series=series)
+            if len(ser) > 1:
+                if req == "auto":
+                    ctype = "column"
+                else:
+                    raise CommandError("Pie charts show one numeric series at a time - use a bar, column or line chart for several series.")
+            else:
+                table = pie_reduce(table, xcol, ser[0])
+        elif req == "auto" and not temporal and len(ser) > 1:
+            ctype = "column"
+        chart = make_chart(table, ctype, title=title, x=xcol, series=ser)
         return table, chart
 
     # ---------------------------------------------------------------- execs
@@ -1427,11 +1508,24 @@ class DataSession:
         msg = f"{len(table):,} row(s) from {len(view):,} data row(s)"
         if filter_desc:
             msg += f", filtered by: {filter_desc}"
+        temporal = any(is_t for *_, is_t in groups)
         chart = None
+        chart_hint = None
         if step.chart:
-            temporal = any(is_t for *_, is_t in groups)
-            table, chart = self._with_chart(table, title, step.chart, temporal=temporal, group_name=gnames[0] if gnames else None)
-        return CommandResult(title=title, kind="chart" if chart else "table", df=table, chart=chart, message=msg)
+            if len(gnames) >= 2:
+                # multi-column group-by: pivot for the chart (Region x Product -> grouped bars)
+                try:
+                    wide, ser, vcol = an.multi_group_chart_table(table, gnames)
+                except AnalysisError as exc:
+                    raise CommandError(str(exc)) from exc
+                msg += f"; chart shows '{vcol}' by {gnames[0]} with one series per {' + '.join(gnames[1:])}"
+                table, chart = self._with_chart(wide, title, step.chart, temporal=temporal, group_name=gnames[0], series=ser)
+            else:
+                table, chart = self._with_chart(table, title, step.chart, temporal=temporal, group_name=gnames[0] if gnames else None)
+        elif len(gnames) >= 2:
+            chart_hint = {"type": "multi_group", "groups": list(gnames), "temporal": temporal}
+        return CommandResult(title=title, kind="chart" if chart else "table", df=table, chart=chart, message=msg,
+                             chart_hint=chart_hint)
 
     def _exec_scalar(self, step: Step) -> CommandResult:
         a = step.args
@@ -1470,11 +1564,26 @@ class DataSession:
             raise CommandError("There is no previous result to chart yet. Ask a question first, e.g. 'total sales by region'.")
         table = prev.df.copy()
         title = prev.title
-        first_col = table.columns[0]
-        temporal = pd.api.types.is_datetime64_any_dtype(table[first_col]) or str(first_col).casefold() in {"month", "year", "quarter", "week", "day"}
-        table, chart = self._with_chart(table, title, step.chart, temporal=temporal, group_name=str(first_col))
+        first_col = str(table.columns[0])
+        temporal = bool(pd.api.types.is_datetime64_any_dtype(table[first_col]) or first_col.casefold() in {"month", "year", "quarter", "week", "day"})
+        group_name = first_col
+        series = getattr(prev, "chart_series", None)
+        hint = getattr(prev, "chart_hint", None)
+        note = ""
+        if hint and hint.get("type") == "multi_group":
+            try:
+                wide, ser, vcol = an.multi_group_chart_table(table, hint["groups"])
+            except AnalysisError as exc:
+                raise CommandError(str(exc)) from exc
+            table = wide
+            series = ser
+            group_name = str(table.columns[0])
+            temporal = bool(hint.get("temporal", False))
+            note = f" (pivoted: {hint['groups'][0]} x {' + '.join(hint['groups'][1:])}, values: {vcol})"
+        table, chart = self._with_chart(table, title, step.chart, temporal=temporal, group_name=group_name, series=series)
         return CommandResult(title=f"{title} (chart)", kind="chart", df=table, chart=chart,
-                             message=f"Chart built from previous result: {prev.title}")
+                             message=f"Chart built from previous result: {prev.title}{note}",
+                             chart_series=series)
 
     def _exec_filter(self, step: Step) -> CommandResult:
         cond = step.args["condition"]
@@ -2047,7 +2156,7 @@ class DataSession:
         chart = None
         if step.chart:
             out, chart = self._with_chart(out, title, step.chart, temporal=True, group_name=gname, series=["Growth (%)"])
-        return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg)
+        return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg, chart_series=["Growth (%)"])
 
     def _exec_running_total(self, step: Step) -> CommandResult:
         a = step.args
@@ -2071,7 +2180,7 @@ class DataSession:
         chart = None
         if step.chart:
             out, chart = self._with_chart(out, title, step.chart, temporal=True, group_name=gname, series=["Running Total"])
-        return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg)
+        return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg, chart_series=["Running Total"])
 
     def _exec_share(self, step: Step) -> CommandResult:
         a = step.args
@@ -2095,7 +2204,7 @@ class DataSession:
         chart = None
         if step.chart:
             out, chart = self._with_chart(out, title, step.chart, group_name=gnames[0], series=["Share (%)"])
-        return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg)
+        return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg, chart_series=["Share (%)"])
 
     def _correlation_result(self, x: str, y: str, r: float, n: int, fdesc: str | None) -> CommandResult:
         title = f"Correlation: {y} vs {x}"
@@ -2143,7 +2252,7 @@ class DataSession:
         chart = None
         if step.chart:
             out, chart = self._with_chart(out, title, step.chart, temporal=True, group_name=gname, series=["Actual", "Forecast"])
-        return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg)
+        return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg, chart_series=["Actual", "Forecast"])
 
     def _exec_pivot(self, step: Step) -> CommandResult:
         a = step.args
@@ -2157,8 +2266,86 @@ class DataSession:
             raise CommandError(str(exc)) from exc
         table.columns = [str(c).replace("__val", value) for c in table.columns]
         title = f"Pivot: {agg_column_name(agg, value)} by {rname} and {cname}"
-        return CommandResult(title=title, kind="table", df=table,
-                             message=f"Pivot table with {len(table):,} row(s) and {max(0, len(table.columns) - 1)} value column(s)")
+        msg = f"Pivot table with {len(table):,} row(s) and {max(0, len(table.columns) - 1)} value column(s)"
+        chart = None
+        if step.chart:
+            table, chart = self._with_chart(table, title, step.chart, group_name=str(table.columns[0]))
+            msg += "; chart shows every pivot column as its own series"
+        return CommandResult(title=title, kind="chart" if chart else "table", df=table, chart=chart, message=msg)
+
+    # ---------------------------------------------------------- fuzzy / near duplicates
+    @staticmethod
+    def _threshold_pct(threshold: float) -> str:
+        return f"{threshold * 100:.0f}%"
+
+    def _fuzzy_result(self, groups, notes, *, apply: bool, before_rows: int, changes: list[str] | None = None) -> CommandResult:
+        threshold_note = ""
+        if not groups:
+            extra = (" " + " ".join(notes)) if notes else ""
+            if apply:
+                return CommandResult(title="Merge fuzzy values", kind="text",
+                                     message="No fuzzy value duplicates found - nothing changed." + extra, chart_series=None)
+            return CommandResult(title="Fuzzy value suggestions", kind="text",
+                                 message="No fuzzy value duplicates found." + extra)
+        table = fz.fuzzy_value_table(groups)
+        if apply:
+            n_variants = int(len(table))
+            n_cols = int(table["Column"].nunique()) if not table.empty else 0
+            msg = (f"Merged {n_variants} value variant(s) into {len(groups)} group(s) across {n_cols} column(s), "
+                   f"affecting {sum(g.rows_affected for g in groups)} row(s): " + "; ".join((changes or [])[:8]))
+            if changes and len(changes) > 8:
+                msg += f" ... (+{len(changes) - 8} more)"
+            return CommandResult(title="Merge fuzzy values", kind="text", message=msg)
+        table = table.head(300).reset_index(drop=True)
+        msg = (f"{len(groups)} suggested merge(s) in {int(table['Column'].nunique())} column(s), affecting "
+               f"{sum(g.rows_affected for g in groups)} row(s). Review the pairs, then run 'merge fuzzy values' to apply them.")
+        if notes:
+            msg += " " + " ".join(notes)
+        return CommandResult(title="Fuzzy value suggestions", kind="table", df=table, message=msg)
+
+    def _exec_fuzzy_values(self, step: Step) -> CommandResult:
+        a = step.args
+        cols, threshold, apply_merge = a.get("columns"), float(a["threshold"]), bool(a.get("apply"))
+        if apply_merge:
+            work, changes, groups = fz.apply_fuzzy_values(self.df, cols, threshold)
+            if not groups or not changes:
+                return self._fuzzy_result(groups, [], apply=True, before_rows=len(self.df))
+            self._snapshot("merge fuzzy values")
+            self._set_df(work)
+            return self._fuzzy_result(groups, [], apply=True, before_rows=len(self.df), changes=changes)
+        groups, notes = fz.fuzzy_value_groups(self.df, cols, threshold)
+        return self._fuzzy_result(groups, notes, apply=False, before_rows=len(self.df))
+
+    def _exec_near_dups(self, step: Step) -> CommandResult:
+        a = step.args
+        threshold = float(a["threshold"])
+        pct = self._threshold_pct(threshold)
+        if a.get("remove"):
+            res = fz.remove_near_duplicates(self.df, threshold)
+            if res.kept_count == 0:
+                extra = " Only the first 1,500 rows were checked." if res.truncated else ""
+                return CommandResult(title="Remove near duplicates", kind="text",
+                                     message=f"No near-duplicate rows found at >= {pct} match - nothing removed.{extra}")
+            self._snapshot("remove near duplicates")
+            self._set_df(res.df)
+            shown = res.removed_rows.head(200).reset_index(drop=True)
+            msg = (f"Removed {res.kept_count:,} near-duplicate row(s) at >= {pct} match, keeping the most complete row of each group. "
+                   f"{len(res.df):,} rows left. Groups: " + "; ".join(res.groups))
+            if res.truncated:
+                msg += " (only the first 1,500 rows were checked)"
+            return CommandResult(title="Removed near-duplicate rows", kind="table", df=shown, message=msg)
+        res = fz.find_near_duplicates(self.df, threshold)
+        if res.pairs.empty:
+            extra = " Only the first 1,500 rows were checked." if res.truncated else ""
+            return CommandResult(title="Near-duplicate rows", kind="text",
+                                 message=f"No near-duplicate rows found at >= {pct} match ({res.rows_checked:,} row(s) checked).{extra}")
+        msg = (f"{res.total_pairs:,} similar row pair(s) at >= {pct} match among {res.rows_checked:,} checked row(s). "
+               f"Row A / Row B are 1-based data-row numbers in the current table; 'Differs in' lists the columns that differ.")
+        if res.total_pairs > len(res.pairs):
+            msg += f" Showing the best {len(res.pairs)} pair(s)."
+        if res.truncated:
+            msg += " Only the first 1,500 rows were checked."
+        return CommandResult(title=f"Near-duplicate rows (match >= {pct})", kind="table", df=res.pairs, message=msg)
 
     def _exec_undo(self) -> CommandResult:
         if not self._undo:
@@ -2313,11 +2500,23 @@ class DataSession:
             if table.empty:
                 raise CommandError("No rows match - the result is empty." + (f" (filter: {fdesc})" if fdesc else ""))
             msg = f"{len(table):,} row(s) from {eng.count():,} data row(s)" + (f", filtered by: {fdesc}" if fdesc else "")
+            temporal = any(is_t for *_, is_t in groups)
             chart = None
+            chart_hint = None
             if step.chart:
-                temporal = any(is_t for *_, is_t in groups)
-                table, chart = self._with_chart(table, title, step.chart, temporal=temporal, group_name=gnames[0] if gnames else None)
-            return CommandResult(title=title, kind="chart" if chart else "table", df=table, chart=chart, message=msg)
+                if len(gnames) >= 2:
+                    try:
+                        wide, ser, vcol = an.multi_group_chart_table(table, gnames)
+                    except AnalysisError as exc:
+                        raise CommandError(str(exc)) from exc
+                    msg += f"; chart shows '{vcol}' by {gnames[0]} with one series per {' + '.join(gnames[1:])}"
+                    table, chart = self._with_chart(wide, title, step.chart, temporal=temporal, group_name=gnames[0], series=ser)
+                else:
+                    table, chart = self._with_chart(table, title, step.chart, temporal=temporal, group_name=gnames[0] if gnames else None)
+            elif len(gnames) >= 2:
+                chart_hint = {"type": "multi_group", "groups": list(gnames), "temporal": temporal}
+            return CommandResult(title=title, kind="chart" if chart else "table", df=table, chart=chart, message=msg,
+                                 chart_hint=chart_hint)
 
         if action == "scalar":
             a = step.args
@@ -2672,7 +2871,7 @@ class DataSession:
             chart = None
             if step.chart:
                 out, chart = self._with_chart(out, title, step.chart, temporal=True, group_name=gname, series=["Growth (%)"])
-            return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg)
+            return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg, chart_series=["Growth (%)"])
 
         if action == "running_total":
             a = step.args
@@ -2694,7 +2893,7 @@ class DataSession:
             chart = None
             if step.chart:
                 out, chart = self._with_chart(out, title, step.chart, temporal=True, group_name=gname, series=["Running Total"])
-            return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg)
+            return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg, chart_series=["Running Total"])
 
         if action == "share":
             a = step.args
@@ -2716,7 +2915,7 @@ class DataSession:
             chart = None
             if step.chart:
                 out, chart = self._with_chart(out, title, step.chart, group_name=gnames[0], series=["Share (%)"])
-            return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg)
+            return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg, chart_series=["Share (%)"])
 
         if action == "correlation":
             a = step.args
@@ -2752,14 +2951,42 @@ class DataSession:
             chart = None
             if step.chart:
                 out, chart = self._with_chart(out, title, step.chart, temporal=True, group_name=gname, series=["Actual", "Forecast"])
-            return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg)
+            return CommandResult(title=title, kind="chart" if chart else "table", df=out, chart=chart, message=msg, chart_series=["Actual", "Forecast"])
+
+        if action == "fuzzy_values":
+            a = step.args
+            cols = [str(c) for c in a["columns"]] if a.get("columns") else None
+            if cols:
+                for c in cols:
+                    if column_kind(self.df[c]) != "text":
+                        raise CommandError(f"'{c}' is not a text column - fuzzy value matching only works on text/category columns.")
+            groups, notes = eng.fuzzy_groups(cols, float(a["threshold"]))
+            if a.get("apply"):
+                if not groups:
+                    return self._fuzzy_result(groups, notes, apply=True, before_rows=eng.count())
+                view, changes = eng.apply_fuzzy_groups(groups)
+                self._big_snapshot("merge fuzzy values")
+                eng.set_current(view)
+                self._big_after()
+                return self._fuzzy_result(groups, notes, apply=True, before_rows=eng.count(), changes=changes)
+            return self._fuzzy_result(groups, notes, apply=False, before_rows=eng.count())
+
+        if action == "near_dups":
+            raise CommandError(
+                "Near-duplicate row detection compares every pair of rows (up to 1,500 rows), so it is not available in big-file mode. "
+                "Use it on a normal-size table, or filter/export a sample first. (Fuzzy value suggestions work in big-file mode.)"
+            )
 
         if action == "pivot":
             a = step.args
             table = eng.pivot(a["value"], a["agg"], a["row"], a["col"])
             title = f"Pivot: {agg_column_name(a['agg'], a['value'])} by {a['row'][0]} and {a['col'][0]}"
-            return CommandResult(title=title, kind="table", df=table,
-                                 message=f"Pivot table with {len(table):,} row(s) and {max(0, len(table.columns) - 1)} value column(s)")
+            msg = f"Pivot table with {len(table):,} row(s) and {max(0, len(table.columns) - 1)} value column(s)"
+            chart = None
+            if step.chart:
+                table, chart = self._with_chart(table, title, step.chart, group_name=str(table.columns[0]))
+                msg += "; chart shows every pivot column as its own series"
+            return CommandResult(title=title, kind="chart" if chart else "table", df=table, chart=chart, message=msg)
 
         if action == "summary":
             table, insights = eng.summary()

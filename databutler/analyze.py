@@ -665,9 +665,20 @@ def pivot_summary(df: pd.DataFrame, value_col: str, agg: str, row_col: str, col_
         dropna=False, observed=True,
     )
     out = out.reset_index()
-    out.columns = _make_unique([f"{value_col} - {c}" if c != row_col and str(c) != row_col else str(c) for c in out.columns])
-    # column labels from pivot may come out as Timestamp or numbers - make headers readable
-    out.columns = _make_unique([str(c) for c in out.columns])
+
+    def _label(c: Any) -> str:
+        if c is None or c is pd.NA or c is pd.NaT or (isinstance(c, float) and np.isnan(c)):
+            return "(blank)"
+        return str(c)
+
+    labels: list[str] = []
+    for c in out.columns:
+        lab = _label(c)
+        if lab == str(row_col):
+            labels.append(str(row_col))
+        else:
+            labels.append(f"{value_col} - {lab}")
+    out.columns = _make_unique(labels)
     first = out.columns[0]
     out[first] = out[first].map(lambda v: "(blank)" if (isinstance(v, float) and np.isnan(v)) or v is None or v is pd.NA or v is pd.NaT else v)
     return out
@@ -910,6 +921,43 @@ def forecast_table(table: pd.DataFrame, part: str, horizon: int = 3) -> tuple[pd
         "future": future, "part": part, "last_label": str(frame["label"].iloc[-1]),
     }
     return pd.DataFrame(rows), info
+
+
+def multi_group_chart_table(table: pd.DataFrame, group_names: list[str], value_col: str | None = None
+                            ) -> tuple[pd.DataFrame, list[str], str]:
+    """Reshape a flat multi-column group-by result into a wide chart table.
+
+    Rows become the first group, columns become the combinations of the remaining groups
+    (e.g. Region x Product), values become the first numeric (or ``value_col``) column.
+    Returns (wide table, series column names, value column used).
+    """
+    if table is None or table.empty:
+        raise AnalysisError("There is nothing to chart - the result is empty.")
+    groups = [g for g in group_names if g in table.columns]
+    if len(groups) < 2:
+        raise AnalysisError("This chart needs at least two grouping columns.")
+    first, rest = groups[0], groups[1:]
+    numeric = [c for c in table.columns if c not in groups]
+    if not numeric:
+        raise AnalysisError("No numeric value column to chart.")
+    vcol = value_col if value_col in numeric else numeric[0]
+    if len(rest) == 1:
+        combo = table[rest[0]].astype(str)
+    else:
+        combo = table[rest].astype(str).agg(" / ".join, axis=1)
+    tmp = pd.DataFrame({
+        first: table[first].to_numpy(),
+        "__series": combo.to_numpy(),
+        "__val": pd.to_numeric(table[vcol], errors="coerce").to_numpy(),
+    })
+    wide = tmp.pivot_table(index=first, columns="__series", values="__val", aggfunc="sum", fill_value=0)
+    wide = wide.reset_index()
+    wide.columns = _make_unique([str(c) for c in wide.columns])
+    series = [c for c in wide.columns if c != first]
+    if not series:
+        raise AnalysisError("Nothing to chart for these groups.")
+    wide = wide.sort_values(first, kind="mergesort").reset_index(drop=True)
+    return wide, series, str(vcol)
 
 
 def normalize_join_key(s: pd.Series, mode: str | None = None) -> pd.Series:

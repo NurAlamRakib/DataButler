@@ -12,7 +12,7 @@ DataButler takes a messy Excel / CSV file - wrong headers, titles on top, mixed 
 6. Optionally attaches an **LLM front-end**: ask a completely free-form question, the LLM translates it into regular commands, and the deterministic engine validates and executes them.
 7. **Fuzzy review**: suggests near-duplicate category spellings (`Dhaaka` -> `Dhaka`) and near-duplicate rows, and merges/removes them only when you ask.
 8. **Drop-a-file automation**: point `databutler watch` at a folder (or schedule it with Task Scheduler) and every Excel/CSV dropped in becomes an automatic report with default charts.
-9. **Point & click + universal icons**: if you are not sure what to type, pick a task and choose your columns from lists - DataButler writes and runs the command. Every task has an icon (🔎 look, 🔢 total, 📈 chart, 🏆 top, 🧹 clean, ⏱ time, 🔗 join, 🛠 fix, 💾 save), and copying a whole help line (command + explanation) also works.
+9. **Point & click + universal icons (every feature in dropdowns)**: if you are not sure what to type, pick a category and an action, choose your columns from lists and press Run - DataButler writes and runs the command. It covers looking at data, totals/averages, pivots, charts, sorting/top, filters, growth/forecast, **Excel-style math columns (add / subtract / multiply / divide)**, cleaning, columns/text and joins. Every task has an icon, and copying a whole help line (command + explanation) also works.
 
 It is deterministic (rule-based, no guessing). Without the optional AI assist it runs fully offline and never sends your data anywhere; with AI assist, only the column schema and your question go to the LLM you configure (the data rows stay on your machine).
 
@@ -50,7 +50,7 @@ databutler chat examples\sample_messy_sales.xlsx
 databutler ui
 ```
 
-or simply double-click **`DataButler.bat`** in this folder. It opens a browser page where you drag-and-drop a file, click the suggested one-click buttons or use the **🧭 Point & click - no typing needed** panel (choose a task and your columns; the command is written for you), type commands in the chat box, see tables and charts instantly, and click **Download Excel report**.
+or simply double-click **`DataButler.bat`** in this folder. It opens a browser page where you drag-and-drop a file, click the suggested one-click buttons or use the **🧭 Point & click — no typing needed (every feature)** panel (choose a category → action → columns; the command is written for you, including **Excel-style math** like multiply/add/subtract/divide), type commands in the chat box, see tables and charts instantly, and click **Download Excel report**.
 
 `dbtr.bat` is a shortcut for the command line (`dbtr clean myfile.xlsx`, `dbtr ask myfile.xlsx "total sales by region"`, ...).
 
@@ -173,6 +173,22 @@ Details: the lookup file is auto-cleaned first (headers, types, spellings) and c
 | `chart it` | Charts the previous result; understands pivots, multi-column group-bys and uses the right series for growth / forecast / share results |
 
 Chart behaviour: several numeric series are never squeezed into an automatic pie chart - auto mode uses grouped columns (or lines over time); asking for `pie chart` with several series gives a clear error instead of a misleading picture. Multi-column group-by results are reshaped into a wide table for the chart (e.g. Region x Product -> one series per product). All of these are native Excel charts in the report.
+
+Natural requests also work: `make a chart of total amount by region`, `make a bar chart of ...`, `show me a line chart of ...`, `visualize total amount by month`. Friendly messages like `hi`, `hello!` or `thanks` get a helpful reply instead of an error; `show me first 5 rows` works too.
+
+### Excel-style math columns (no formula needed)
+
+| You type | Effect |
+|---|---|
+| `multiply Units by Unit Price as Revenue` | New column `Revenue = Units × Unit Price` (`as <name>` is optional; a sensible name is generated) |
+| `Units * 2 as DoubleUnits` | Column × number; symbols `+ - * / × ÷ −` all work |
+| `add Units and Total Amount as Sum1` / `add 100 to Total Amount as Bigger` | Add two columns or a number to a column |
+| `subtract Cost from Sales as Profit` / `Total Amount - Units` | Subtract in the right order (`subtract X from Y` = Y − X) |
+| `divide Total Amount by Units as Ratio` / `Total Amount / Units` | Divide; division by zero becomes blank instead of crashing |
+| `add column Net = Total Amount * 0.9` | Classic `add column` syntax still works |
+| `add column Flag = if Sales > 50000 then High else Low` | IF / bucket column |
+
+Every operation is also in the dropdown: **🧮 Math column (like Excel)** → choose operation → pick two columns or type numbers → name the new column → **▶ Run**.
 
 ### Organise / fix (changes the working table)
 
@@ -402,7 +418,8 @@ Exit code is `0` on success and `1` on error; errors are short plain-English mes
 - Drag-and-drop upload of one or several files (or **Load demo file**). Upload related files together and you can `join with other.csv on ID`.
 - Cleaning card with metrics and an expander showing the column profile, fixes and insights.
 - Suggestion buttons built from your actual columns (summary, totals, chart, growth, top 5, ...).
-- Chat box: tables, numbers, charts, summaries, joins and column commands; errors are shown inline.
+- **Point & click panel covering every feature** in dropdowns: Look, Calculate & compare, Charts, Sort & top, Filter & missing, Time & growth, **Math column (Excel-like add/subtract/multiply/divide)**, Clean & fix, Columns & text, Join another file. No typing needed; the generated command is shown before it runs.
+- Chat box: tables, numbers, charts, summaries, joins, math columns and natural requests (`arrange it by date`, `multiply Units by Price as Revenue`, `make a chart of ...`); errors are shown inline.
 - Sidebar: sheet selector for multi-sheet workbooks, names of the other files available to join, **Download Excel report**, and an **AI assist (optional LLM)** panel with a toggle (plus the full command cheat sheet).
 - Multi-series charts (pivot / multi-column group-bys) render grouped bars or multi-line charts; fuzzy suggestions appear as tables you can copy into `merge fuzzy values`.
 - Phone-friendly layout (columns wrap on narrow screens); deploy it online for phone use with the steps above.
@@ -423,6 +440,7 @@ databutler/
   report.py    XlsxWriter report: Summary, data sheets, result sheets, native Excel charts
   cli.py       clean / ask / run / chat / watch / ui / commands
   ui.py        Streamlit web app
+  guide.py     point-and-click command builders (every feature in dropdowns, incl. Excel-style math)
   fuzzy.py     fuzzy value matching + near-duplicate row detection (advisory until merged)
   llm.py       optional LLM front-end: question -> validated commands (OpenAI-compatible API)
   watch.py     inbox folder watcher: auto-clean + default charts + report per dropped file
@@ -443,13 +461,15 @@ streamlit_app.py             entry point for Streamlit Community Cloud (phone/on
 .streamlit/config.toml       Streamlit theme & upload-limit config
 .github/workflows/           tests.yml (CI on every push) + build-exe.yml (Windows exe on tags)
 tests/
-  test_databutler.py         59 tests: cleaning, parsing, commands, joins, computed columns,
+  test_databutler.py         62 tests: cleaning, parsing, commands, joins, computed columns,
                              growth/forecast/correlation, fuzzy/near-duplicates, multi-series
                              charts, LLM front-end (mocked + local HTTP), folder watcher, big
                              mode, report workbook, UI smoke test + point & click, pasted help
                              lines, every help example executed, suggestions always runnable,
                              date-part filters (pandas vs big mode), typo-tolerant counts,
-                             natural sort phrases ('arrange it by date', 'newest first')
+                             natural sort phrases ('arrange it by date', 'newest first'),
+                             every guided-builder command, Excel-style math columns
+                             (pandas + big mode), greetings and natural chart requests
 ```
 
 Run the tests:

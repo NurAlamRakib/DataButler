@@ -22,6 +22,7 @@ if str(ROOT) not in sys.path:
 
 from databutler import bigdata, cli  # noqa: E402
 from databutler import fuzzy as fz  # noqa: E402
+from databutler import guide as gd  # noqa: E402
 from databutler import llm  # noqa: E402
 from databutler import watch as watch_mod  # noqa: E402
 from databutler.analyze import (  # noqa: E402
@@ -1433,9 +1434,9 @@ def test_streamlit_ui_smoke(monkeypatch):
     at3.run()
     at3.button(key="btn_demo").click().run()
     goal = [s for s in at3.selectbox if str(s.key).startswith("guide_goal_")][0]
-    goal.select([o for o in goal.options if "Total of a number" in o][0]).run()
+    goal.select([o for o in goal.options if "Calculate & compare" in o][0]).run()
     [s for s in at3.selectbox if str(s.key).startswith("guide_measure_")][0].select("Total Amount").run()
-    [s for s in at3.selectbox if str(s.key).startswith("guide_group_")][0].select("REGION").run()
+    [s for s in at3.multiselect if str(s.key).startswith("guide_groups_")][0].select("REGION").run()
     run_btn = [b for b in at3.button if str(b.key).startswith("guide_run_")][0]
     assert not run_btn.disabled
     run_btn.click().run()
@@ -1443,6 +1444,27 @@ def test_streamlit_ui_smoke(monkeypatch):
     assert any("Total Amount by REGION" in m.value for m in at3.markdown)
     # and the same via the click-to-run suggestion buttons
     assert any(str(b.key).startswith("sug_") for b in at3.button) is False   # suggestions hide after first answer
+
+    # Excel-like math from the dropdown: multiply Units × Unit Price (BDT) -> new column
+    atm = AppTest.from_file(str(ROOT / "databutler" / "ui.py"), default_timeout=120)
+    atm.run()
+    atm.button(key="btn_demo").click().run()
+    mg = [s for s in atm.selectbox if str(s.key).startswith("guide_goal_")][0]
+    mg.select([o for o in mg.options if "Math column" in o][0]).run()
+    mop = [s for s in atm.selectbox if str(s.key).startswith("guide_math_op_")][0]
+    mop.select([o for o in mop.options if "Multiply" in o][0]).run()
+    [s for s in atm.selectbox if str(s.key).startswith("guide_math_First_col_")][0].select("Units").run()
+    [s for s in atm.selectbox if str(s.key).startswith("guide_math_Second_col_")][0].select("Unit Price (BDT)").run()
+    mrun = [b for b in atm.button if str(b.key).startswith("guide_run_")][0]
+    assert not mrun.disabled
+    mrun.click().run()
+    assert not atm.exception
+    msess = atm.session_state["session"]
+    assert "Units * Unit Price (BDT)" in msess.df.columns
+    assert msess.df["Units * Unit Price (BDT)"].iloc[0] == pytest.approx(
+        msess.df["Units"].iloc[0] * msess.df["Unit Price (BDT)"].iloc[0]
+    )
+    assert not atm.error
 
     at4 = AppTest.from_file(str(ROOT / "databutler" / "ui.py"), default_timeout=120)
     at4.run()
@@ -1669,6 +1691,200 @@ def test_arrange_and_sort_phrases_with_date_alias(tmp_path):
     r = sb.execute("arrange it by date")[0]
     assert "measured_utc ascending" in r.title
     assert r.df["measured_utc"].is_monotonic_increasing
+
+
+def test_every_guided_builder_command_executes(tmp_path):
+    """Every dropdown action builds a real command that runs successfully on the demo workbook."""
+    def fresh():
+        return DataSession(SAMPLE_XLSX, output_dir=tmp_path, relative_base=ROOT / "examples")
+
+    cmds = [
+        # look
+        gd.summary(), gd.columns_list(), gd.count_rows(), gd.count_columns(),
+        gd.preview(5), gd.preview(5, tail=True), gd.undo(), gd.clear_results(),
+        # calculate & compare
+        gd.aggregate("sum", "Total Amount", [gd.q("REGION")]),
+        gd.aggregate("mean", "Total Amount", [gd.q("Product"), gd.q("Payment Status")]),
+        gd.aggregate("count", None, [gd.q("REGION")]),
+        gd.aggregate("count", "Total Amount", [gd.q("REGION")]),
+        gd.aggregate("median", "Total Amount", ["month"]),
+        gd.aggregate("std", "Total Amount", [gd.q("REGION")]),
+        gd.aggregate("sum", "Total Amount", [gd.q("REGION")], where='Region = "Dhaka"'),
+        gd.pivot("sum", "Total Amount", gd.q("REGION"), gd.q("Product")),
+        gd.pivot("mean", "Unit Price (BDT)", gd.q("Product"), "month"),
+        gd.correlation("Units", "Total Amount"),
+        # charts
+        gd.chart("auto", "sum", "Total Amount", gd.q("REGION")),
+        gd.chart("bar", "sum", "Total Amount", gd.q("REGION")),
+        gd.chart("column", "mean", "Total Amount", gd.q("REGION")),
+        gd.chart("line", "sum", "Total Amount", "month"),
+        gd.chart("pie", "sum", "Total Amount", gd.q("REGION")),
+        gd.chart("doughnut", "sum", "Total Amount", gd.q("REGION")),
+        gd.chart("area", "sum", "Total Amount", "month"),
+        gd.scatter("Total Amount", "Units"), gd.histogram("Total Amount"),
+        # sort / top
+        gd.sort("Order Date", "asc"), gd.sort("Total Amount", "desc"),
+        gd.top_rows(5, "Total Amount"), gd.top_rows(5, "Total Amount", "asc"),
+        gd.top_groups(5, gd.q("Customer Name"), "Total Amount"),
+        gd.top_groups(3, gd.q("Product"), "Total Amount", "mean", "asc"),
+        gd.top_groups(5, "month", "Total Amount"),
+        # filter / missing
+        gd.filter_rows(gd.q("REGION"), "=", "Dhaka"),
+        gd.filter_rows(gd.q("Product"), "contains", "Widget"),
+        gd.filter_rows(gd.q("Total Amount"), ">", "50000"),
+        gd.filter_rows(gd.q("REGION"), "in", "Dhaka, Sylhet"),
+        gd.filter_rows(gd.q("REGION"), "not in", "Dhaka, Sylhet"),
+        gd.filter_rows(gd.q("Payment Status"), "is not empty"),
+        gd.filter_rows("month", "=", "2024-03"),
+        gd.drop_missing(), gd.drop_missing(["Units", "Payment Status"]),
+        # time
+        gd.growth("Total Amount", "month"), gd.growth("Total Amount", "month", yoy=True),
+        gd.running_total("Total Amount", "month"),
+        gd.share("Total Amount", gd.q("REGION")),
+        gd.forecast("Total Amount", "month", 3),
+        # math
+        gd.math_column("New1", ("col", "Units"), "*", ("col", "Unit Price (BDT)")),
+        gd.math_column("New2", ("col", "Total Amount"), "+", ("num", 100)),
+        gd.math_column(None, ("col", "Total Amount"), "-", ("col", "Units")),
+        gd.math_column("New3", ("num", 100), "/", ("col", "Units")),
+        gd.if_column("Big", "Total Amount", ">", "50000", "High", "Low"),
+        gd.if_column(None, "REGION", "=", "Dhaka", "Yes", "No"),
+        gd.days_between("Days", "Order Date", "Order Date"),
+        # clean
+        gd.dedupe(), gd.dedupe(["Customer Name"]),
+        gd.fill_missing(["Units"], "median"), gd.fill_missing([], "auto"),
+        gd.replace_values("Dhaka", "DHAKA", "REGION"), gd.replace_values("Widget A", "Widget A+", None),
+        gd.round_column("Total Amount", 0), gd.round_column("Unit Price (BDT)", 2),
+        gd.convert_column("Units", "number"), gd.convert_column("Payment Status", "text"),
+        gd.fuzzy_values(), gd.fuzzy_values(["Product"], apply=True),
+        gd.near_duplicates(), gd.near_duplicates(remove=True),
+        # columns
+        gd.rename_column("Payment Status", "Status"),
+        gd.keep_columns(["REGION", "Total Amount"]),
+        gd.drop_columns(["Customer Name", "Payment Status"]),
+        gd.split_column("Customer Name", "space", ["First", "Last"]),
+        gd.merge_columns(["REGION", "Product"], "dash", "RegionProduct"),
+        gd.rank_column("Total Amount", "desc"), gd.rank_column("Total Amount", "asc"),
+        # join
+        gd.join_file("sample_product_costs.csv", "Product"),
+        gd.join_file("sample_product_costs.csv", "Product", "inner"),
+    ]
+    for cmd in cmds:
+        s = fresh()
+        try:
+            results = s.execute(cmd)
+        except Exception as exc:  # pragma: no cover
+            pytest.fail(f"guided command failed: {cmd!r} -> {type(exc).__name__}: {exc}")
+        assert results, cmd
+
+
+def test_natural_math_commands_create_correct_columns(tmp_path):
+    src = SAMPLE_XLSX
+    out = tmp_path
+    plus_cases = [
+        ("multiply Units by Unit Price (BDT) as Line Total", "Line Total", lambda d: d["Units"] * d["Unit Price (BDT)"]),
+        ("Units * 2 as DoubleUnits", "DoubleUnits", lambda d: d["Units"] * 2),
+        ("Units × 2 as DoubleUnits2", "DoubleUnits2", lambda d: d["Units"] * 2),
+        ("add Units and Total Amount as Sum1", "Sum1", lambda d: d["Units"] + d["Total Amount"]),
+        ("add 100 to Total Amount as Plus100", "Plus100", lambda d: d["Total Amount"] + 100),
+        ("Total Amount plus Units as Plus2", "Plus2", lambda d: d["Total Amount"] + d["Units"]),
+        ("Total Amount + Units as Plus3", "Plus3", lambda d: d["Total Amount"] + d["Units"]),
+        ("subtract Units from Total Amount as Diff1", "Diff1", lambda d: d["Total Amount"] - d["Units"]),
+        ("Total Amount minus Units as Diff2", "Diff2", lambda d: d["Total Amount"] - d["Units"]),
+        ("Total Amount - Units as Diff3", "Diff3", lambda d: d["Total Amount"] - d["Units"]),
+        ("subtract Total Amount from Units as Diff4", "Diff4", lambda d: d["Units"] - d["Total Amount"]),
+        ("divide Total Amount by Units as Ratio1", "Ratio1", lambda d: d["Total Amount"] / d["Units"]),
+        ("Total Amount / Units as Ratio2", "Ratio2", lambda d: d["Total Amount"] / d["Units"]),
+        ("Total Amount divided by Units as Ratio3", "Ratio3", lambda d: d["Total Amount"] / d["Units"]),
+        ("Total Amount * 1.1 as WithTax", "WithTax", lambda d: d["Total Amount"] * 1.1),
+        ("Units minus 1 as UnitsMinus", "UnitsMinus", lambda d: d["Units"] - 1),
+    ]
+    for cmd, col, expected in plus_cases:
+        s = DataSession(src, output_dir=out, relative_base=ROOT / "examples")
+        before = set(s.df.columns)
+        r = s.execute(cmd)[0]
+        assert col in s.df.columns and col not in before, cmd
+        exp = expected(s.df.drop(columns=[col]))
+        got = s.df[col]
+        assert np.allclose(got.to_numpy(dtype=float), exp.to_numpy(dtype=float), equal_nan=True), cmd
+
+    # automatic name + uniqueness when no 'as <name>' is given
+    s = DataSession(src, output_dir=out, relative_base=ROOT / "examples")
+    s.execute("multiply Units by 2")
+    assert "Units * 2" in s.df.columns
+    s.execute("multiply Units by 2")
+    assert "Units * 2 (2)" in s.df.columns and np.allclose(s.df["Units * 2"], s.df["Units"] * 2, equal_nan=True)
+    assert s.df["Units * 2 (2)"].equals(s.df["Units * 2"])
+
+    # division by zero becomes blank instead of crashing the report
+    s = DataSession(src, output_dir=out, relative_base=ROOT / "examples")
+    s.execute("Total Amount / 0 as ZeroDiv")
+    assert s.df["ZeroDiv"].isna().all()
+    s.execute("divide 2 into Units as Half")
+    assert np.allclose(s.df["Half"], 2 / s.df["Units"], equal_nan=True)
+
+    # non-numeric columns give a clear error
+    s = DataSession(src, output_dir=out, relative_base=ROOT / "examples")
+    with pytest.raises(CommandError) as excinfo:
+        s.execute("multiply REGION by Units")
+    assert "not numeric" in str(excinfo.value).lower()
+
+    # every help / natural order still works (math parser does not steal normal commands)
+    s = DataSession(src, output_dir=out, relative_base=ROOT / "examples")
+    assert s.execute("sum of Total Amount by REGION")[0].kind == "table"
+    assert s.execute("total Total Amount by REGION")[0].kind == "table"
+    assert s.execute("average Unit Price (BDT) by Product")[0].kind == "table"
+
+    # the same math works in big-file SQL mode
+    csv = tmp_path / "math_big.csv"
+    csv.write_text("Units,Price\n2,10\n5,20\n3,7.5\n", encoding="utf-8")
+    big_out = tmp_path / "big_math"; big_out.mkdir()
+    sb = DataSession(csv, force_big=True, output_dir=big_out, relative_base=tmp_path)
+    sb.execute("multiply Units by Price as Total")
+    sb.execute("add 100 to Total as Plus100")
+    sb.execute("subtract Units from Total as Margin")
+    rows = sorted(zip(sb.df["Units"], sb.df["Total"], sb.df["Plus100"], sb.df["Margin"]))
+    assert rows == [(2.0, 20.0, 120.0, 18.0), (3.0, 22.5, 122.5, 19.5), (5.0, 100.0, 200.0, 95.0)]
+
+
+def test_natural_phrases_greetings_and_chart_requests(tmp_path):
+    out = tmp_path
+
+    # greetings / thanks are answered kindly instead of showing a red error
+    for text, expect in [("hi", "Hi!"), ("hello!", "Hi!"), ("hey", "Hi!"), ("thanks", "welcome"), ("thank you!", "welcome")]:
+        s = DataSession(SAMPLE_XLSX, output_dir=out, relative_base=ROOT / "examples")
+        r = s.execute(text)[0]
+        assert r.kind == "text" and expect in r.message
+
+    # conversational prefixes are ignored and the real command runs
+    s = DataSession(SAMPLE_XLSX, output_dir=out, relative_base=ROOT / "examples")
+    assert s.execute("hi how many rows")[0].value == 118
+    assert len(s.execute("show me first 5 rows")[0].df) == 5
+    assert len(s.execute("please show me the last 3 rows")[0].df) == 3
+
+    # natural chart requests
+    for text in [
+        "make a chart of total amount by region",
+        "make a bar chart of total amount by region",
+        "create a line chart of total amount by month",
+        "create a pie chart of total amount by region",
+        "show me a chart of total amount by region",
+        "give me a chart of total amount by region",
+        "visualize total amount by month",
+        "visualise total amount by month",
+        "draw a chart of total amount by region",
+    ]:
+        s = DataSession(SAMPLE_XLSX, output_dir=out, relative_base=ROOT / "examples")
+        r = s.execute(text)[0]
+        assert r.kind == "chart" and r.chart is not None, text
+
+    # big-file SQL mode also answers greetings (delegated to the common handler)
+    csv = tmp_path / "hello.csv"
+    csv.write_text("A,B\n1,2\n", encoding="utf-8")
+    big_out = tmp_path / "big_hello"; big_out.mkdir()
+    sb = DataSession(csv, force_big=True, output_dir=big_out, relative_base=tmp_path)
+    assert sb.execute("hello")[0].kind == "text"
+    assert sb.execute("make a chart of total B by A")[0].kind == "chart"
 
 
 def test_suggestions_always_execute_and_single_month_uses_week(tmp_path):

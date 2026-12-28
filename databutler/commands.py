@@ -132,6 +132,8 @@ HELP_SECTIONS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
         ('split "Full Name" by space into First, Last', ""),
         ('merge First and Last into "Full Name" with space', ""),
         ("add column Profit = Sales - Cost", ""),
+        ("multiply Units by Unit Price as Revenue", "Excel-style math: add, subtract, multiply or divide columns / numbers"),
+        ("subtract Cost from Sales as Gross", ""),
         ("add column Segment = if Sales > 50000 then High else Low", ""),
         ("add column Days = days between Order Date and Delivery Date", ""),
         ("add column Share = percentage of Sales by Region", ""),
@@ -193,10 +195,7 @@ del _icon, _title, _items, _cmd, _desc
 def _prep_text(text: str) -> str:
     t = str(text).replace("\u00a0", " ").strip()
     t = re.sub(r"\s+", " ", t)
-    if t.endswith("?"):
-        t = t[:-1].strip()
-    if t.endswith(".") and not t.endswith(".."):
-        t = t[:-1].strip()
+    t = re.sub(r"[?!.]+$", "", t).strip()
     return t
 
 
@@ -600,6 +599,8 @@ _RE_CHART_TYPE_FIRST = re.compile(rf"^(?P<type>{CHART_TYPES})\s+(?:chart|graph|p
 _RE_HIST = re.compile(r"^histogram\s+(?:of|for)\s+(?P<col>.+)$", re.I)
 
 _META_HELP = {"help", "?", "commands", "what can you do", "what can i type", "examples"}
+_META_HELLO = {"hi", "hello", "hey", "hi there", "hello there", "good morning", "good afternoon", "good evening", "yo"}
+_META_THANKS = {"thanks", "thank you", "thankyou", "thank you so much", "thanks a lot", "great thanks"}
 _META_UNDO = {"undo", "revert", "go back", "rollback"}
 _META_COLUMNS = {"columns", "list columns", "show columns", "what columns", "what columns do i have", "fields", "column names"}
 _RE_SUMMARY = re.compile(
@@ -614,10 +615,28 @@ _RE_SAVE = re.compile(
     r"(?:\s+(?:as|to|into))?\s*(?P<path>.*)$",
     re.I,
 )
-_RE_HEAD_N = re.compile(r"^(?:show\s+|preview\s+|display\s+)?(?:the\s+)?(?:first|top)\s+(?P<n>\d+)\s+(?:rows?|records?|entries?)$", re.I)
-_RE_TAIL_N = re.compile(r"^(?:show\s+|preview\s+|display\s+)?(?:the\s+)?(?:last|final)\s+(?P<n>\d+)\s+(?:rows?|records?|entries?)$", re.I)
+_RE_HEAD_N = re.compile(r"^(?:(?:show|preview|display)\s+(?:me\s+|us\s+)?)?(?:the\s+)?(?:first|top)\s+(?P<n>\d+)\s+(?:rows?|records?|entries?)$", re.I)
+_RE_TAIL_N = re.compile(r"^(?:(?:show|preview|display)\s+(?:me\s+|us\s+)?)?(?:the\s+)?(?:last|final)\s+(?P<n>\d+)\s+(?:rows?|records?|entries?)$", re.I)
 _RE_HEADTAIL = re.compile(r"^(?P<w>head|tail)(?:\s+(?P<n>\d+))?$", re.I)
-_RE_SHOW_N = re.compile(r"^(?:show|view|preview|display)\s+(?:me\s+)?(?:the\s+)?(?P<n>\d+)\s+(?:rows?|records?|entries?)$", re.I)
+_RE_SHOW_N = re.compile(r"^(?:show|view|preview|display)\s+(?:me\s+|us\s+)?(?:the\s+)?(?P<n>\d+)\s+(?:rows?|records?|entries?)$", re.I)
+_RE_CHART_REWRITE = re.compile(
+    r"^(?:make|create|build|show|give\s+me|give|display|draw|plot)\s+(?:me\s+|us\s+)?(?:a\s+|an\s+|the\s+)?"
+    r"(?:(?P<type>bar|column|line|pie|doughnut|donut|area)\s+)?(?:chart|graph|plot)\s+(?:of|for|showing|on)?\s*(?P<rest>.+)$",
+    re.I,
+)
+_RE_VISUALIZE = re.compile(r"^(?:visuali[sz]e|visualise|visualize|chart\s+me|show\s+me\s+a\s+chart\s+of)\s+(?P<rest>.+)$", re.I)
+
+
+def _rewrite_chart_request(text: str) -> str:
+    """'make a line chart of sales by month' / 'visualize sales by month' -> 'chart line sales by month'."""
+    m = _RE_CHART_REWRITE.match(text)
+    if m:
+        ctype = (m.group("type") or "").strip()
+        return f"chart {ctype + ' ' if ctype else ''}{m.group('rest').strip()}"
+    m = _RE_VISUALIZE.match(text)
+    if m:
+        return f"chart {m.group('rest').strip()}"
+    return text
 
 _RE_DROP_COLS = re.compile(
     r"^(?:drop|remove|delete)\s+(?:(?:the\s+)?(?:columns?|cols?|fields?)\s+(?P<a>.+)|(?P<b>.+?)\s+(?:columns?|cols?|fields?))$",
@@ -662,11 +681,29 @@ _RE_MERGE = re.compile(
     re.I,
 )
 _RE_ADD_COL = re.compile(
-    r"^(?:add|create)\s+(?:a\s+)?(?:new\s+)?column\s+(?:called\s+|named\s+)?(?P<name>.+?)\s*(?:=|as)\s*(?P<expr>.+)$",
+    r"^(?:add|create)\s+(?:a\s+)?(?:new\s+)?column\s+(?:called\s+|named\s+)?"
+    r"(?P<name>\"[^\"]+\"|'[^']+'|.+?)\s*(?:=|as)\s*(?P<expr>.+)$",
     re.I,
 )
 _RE_CONVERT = re.compile(
     r"^convert\s+(?:the\s+)?(?:column\s+)?(?P<col>.+?)\s+(?:to|into)\s+(?P<kind>number|numeric|date|datetime|text|string|boolean|yes/no)$",
+    re.I,
+)
+
+# --- plain-English Excel-style math: multiply A by B, subtract B from A ... --
+_RE_MATH_VERB = re.compile(
+    r"^(?P<verb>multiply|times|add|plus|subtract|minus|deduct|divide)\s+(?:of\s+)?(?P<first>.+?)\s+"
+    r"(?P<link>by|and|with|from|into|to)\s+(?P<second>.+?)"
+    r"(?:\s+(?:as|named|called)\s+(?P<name>.+))?$",
+    re.I,
+)
+_RE_MATH_INFIX = re.compile(
+    r"^(?P<a>.+?)\s+(?P<word>plus|minus|times|multiplied\s+by|divided\s+by|added\s+to|subtracted\s+from)\s+"
+    r"(?P<b>.+?)(?:\s+(?:as|named|called)\s+(?P<name>.+))?$",
+    re.I,
+)
+_RE_MATH_SYMBOL = re.compile(
+    r"^(?P<a>.+?)\s*(?P<op>[+\-*/×÷−])\s*(?P<b>.+?)(?:\s+(?:as|named|called)\s+(?P<name>.+))?$",
     re.I,
 )
 _RE_PIVOT = re.compile(
@@ -972,10 +1009,112 @@ def _parse_chart_prefix(t: str) -> tuple[str | None, str] | None:
     return None
 
 
+def _math_operand(df: pd.DataFrame, text: str) -> tuple[str, Any]:
+    """Resolve one side of a plain-English math command to ('col', column) or ('num', value)."""
+    s = text.strip().strip('"').strip("'")
+    for c in df.columns:
+        if str(c).casefold() == s.casefold():
+            return ("col", str(c))
+    num = parse_number(s)
+    if num is not None:
+        return ("num", float(num))
+    # Never fuzzy-match a whole sentence/question as a column: that is how "2024-03" in a
+    # filter could otherwise be read as "Sales - 3".
+    if re.search(r"[=<>]|\b(?:where|and|or|filter|sort|arrange|group|by|chart|show|how|many|rows?|columns?)\b", s, re.I):
+        raise ColumnNotFound(f"I couldn't find a column matching '{s}'.")
+    return ("col", resolve_column(df, s))
+
+
+def _math_new_name(df: pd.DataFrame, base: str, explicit: str | None) -> str:
+    if explicit and explicit.strip():
+        return _strip_quotes(explicit.strip())
+    base = (base.strip() or "Calculation")[:80]
+    used = {str(c).casefold() for c in df.columns}
+    if base.casefold() not in used:
+        return base
+    i = 2
+    while f"{base} ({i})".casefold() in used:
+        i += 1
+    return f"{base} ({i})"
+
+
+def _parse_math_command(t: str, df: pd.DataFrame, raw: str) -> Step | None:
+    """'multiply Units by Price as Revenue', 'Sales minus Cost', 'Sales * 1.1' -> add_column step.
+
+    Only plain calculations are accepted here; if the words do not resolve to real columns or
+    numbers the function returns None so the normal parser can handle the text (or give its
+    usual helpful error).
+    """
+    def label(spec: tuple[str, Any]) -> str:
+        kind, v = spec
+        if kind == "num":
+            return str(int(v)) if float(v).is_integer() else f"{float(v):.10g}"
+        return str(v)
+
+    def make(left: tuple[str, Any], op: str, right: tuple[str, Any], name: str | None) -> Step:
+        ltxt, rtxt = label(left), label(right)
+        expr_text = f"{ltxt} {op} {rtxt}"
+        col_name = _math_new_name(df, expr_text, name)
+        return Step("add_column", {"name": col_name, "left": left, "op": op, "right": right, "expr_text": expr_text}, raw=raw)
+
+    m = _RE_MATH_VERB.match(t)
+    if m:
+        verb = m.group("verb").casefold()
+        link = m.group("link").casefold()
+        try:
+            first = _math_operand(df, m.group("first"))
+            second = _math_operand(df, m.group("second"))
+        except (AnalysisError, CommandError):
+            return None
+        op = {"multiply": "*", "times": "*", "add": "+", "plus": "+", "subtract": "-", "minus": "-", "deduct": "-", "divide": "/"}[verb]
+        if verb in {"subtract", "minus", "deduct"} and link == "from":
+            left, right = second, first              # subtract Cost from Sales -> Sales - Cost
+        elif verb in {"add", "plus"} and link == "to":
+            left, right = second, first              # add 10 to Sales -> Sales + 10
+        else:
+            left, right = first, second
+        return make(left, op, right, m.group("name"))
+
+    m = _RE_MATH_INFIX.match(t)
+    if m:
+        try:
+            a = _math_operand(df, m.group("a"))
+            b = _math_operand(df, m.group("b"))
+        except (AnalysisError, CommandError):
+            return None
+        w = re.sub(r"\s+", " ", m.group("word").casefold())
+        if w in {"plus", "added to"}:
+            left, right, op = (b, a, "+") if w == "added to" else (a, b, "+")
+        elif w == "minus":
+            left, right, op = a, b, "-"
+        elif w in {"times", "multiplied by"}:
+            left, right, op = a, b, "*"
+        elif w == "divided by":
+            left, right, op = a, b, "/"
+        else:  # subtracted from: A subtracted from B -> B - A
+            left, right, op = b, a, "-"
+        return make(left, op, right, m.group("name"))
+
+    m = _RE_MATH_SYMBOL.match(t)
+    if m:
+        try:
+            a = _math_operand(df, m.group("a"))
+            b = _math_operand(df, m.group("b"))
+        except (AnalysisError, CommandError):
+            return None
+        op = {"+": "+", "-": "-", "−": "-", "*": "*", "×": "*", "/": "/", "÷": "/"}[m.group("op")]
+        return make(a, op, b, m.group("name"))
+    return None
+
+
 def parse_command(text: str, df: pd.DataFrame) -> Step:
     """Parse one command (no ';') into a Step."""
     raw = str(text)
     t = _prep_text(raw)
+    if t.casefold() in _META_HELLO:
+        return Step("greeting", {"kind": "hello"}, raw=raw)
+    if t.casefold() in _META_THANKS:
+        return Step("greeting", {"kind": "thanks"}, raw=raw)
     t = _strip_polite(t)
     if not t:
         raise ParseError("Please type a command. Type 'help' to see examples.")
@@ -986,6 +1125,10 @@ def parse_command(text: str, df: pd.DataFrame) -> Step:
         t = alias
         raw = alias
     low = t.casefold()
+    rewritten = _rewrite_chart_request(t)
+    if rewritten != t:
+        t = rewritten
+        low = t.casefold()
 
     # ---------------- meta commands -----------------------------------------
     if low in _META_HELP:
@@ -1172,6 +1315,9 @@ def _parse_core(t: str, df: pd.DataFrame, raw: str) -> Step:
         kind = m.group("kind").casefold()
         kind = {"numeric": "number", "string": "text", "yes/no": "boolean"}.get(kind, kind)
         return Step("convert", {"col": col, "to": kind}, raw=raw)
+    math_step = _parse_math_command(t, df, raw)
+    if math_step is not None:
+        return math_step
 
     # ---------------- round / rank the working table ---------------------------
     m = _RE_ROUND.match(t)
@@ -1605,6 +1751,13 @@ class DataSession:
             table, insights = describe_dataframe(self.df)
             msg = "\n".join(insights) if insights else "No columns to summarise."
             return CommandResult(title="Data summary", kind="summary", df=table, message=msg)
+        if action == "greeting":
+            if step.args.get("kind") == "thanks":
+                msg = "You're welcome! Upload another file or type 'help' whenever you need me."
+            else:
+                msg = ("Hi! Upload an Excel/CSV file in the sidebar (or click 'Load demo file'), then tell me what you want "
+                       "- or open the '🧭 Point & click' panel and choose from the dropdowns.")
+            return CommandResult(title="Hello", kind="text", message=msg)
         if action == "columns":
             lines = [f"{i + 1}. {c}  ({_kind_label(self.df[c])})" for i, c in enumerate(self.df.columns)]
             return CommandResult(title="Columns", kind="text",
@@ -2658,7 +2811,7 @@ class DataSession:
         """Execute a parsed step against the DuckDB-backed working view."""
         action = step.action
         eng = self.engine
-        if action in {"help", "columns", "count_columns", "clear", "chart_last", "save", "undo"}:
+        if action in {"help", "columns", "count_columns", "clear", "chart_last", "save", "undo", "greeting"}:
             return self._run(step)
 
         if action == "aggregate":

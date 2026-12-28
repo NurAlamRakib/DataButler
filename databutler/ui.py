@@ -18,6 +18,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 import pandas as pd  # noqa: E402
 import streamlit as st  # noqa: E402
 
+from databutler import guide as gd  # noqa: E402
 from databutler.clean import fmt_num  # noqa: E402
 from databutler.commands import HELP_SECTIONS, CommandError, DataSession, describe_dataframe  # noqa: E402
 from databutler.ingest import IngestError  # noqa: E402
@@ -236,11 +237,6 @@ def _suggestion_label(cmd: str) -> str:
     return f"{icon} {cmd}"
 
 
-def _quote_col(name: str) -> str:
-    """Column name -> a safely quoted token for a command."""
-    return '"' + str(name).replace('"', "") + '"'
-
-
 def _column_roles(df: pd.DataFrame) -> tuple[list[str], list[str], list[str]]:
     numeric = [
         str(c) for c in df.columns
@@ -251,92 +247,474 @@ def _column_roles(df: pd.DataFrame) -> tuple[list[str], list[str], list[str]]:
     return numeric, dates, others
 
 
-_GUIDE_GOALS: tuple[tuple[str, str], ...] = (
-    ("🔎 Summary - clean report, column types & insights", "summary"),
-    ("🔢 Total of a number by group (e.g. total sales by region)", "total"),
-    ("📈 Chart of a total by group or month", "chart"),
-    ("🏆 Top N by total (biggest customers, products ...)", "top"),
-    ("🔎 Filter rows - keep rows that match a condition", "filter"),
-    ("🧽 Fill missing values in a column", "fill"),
-    ("🧹 Remove duplicate rows", "dedupe"),
+# Point & click menu: (icon + category label, category id, ((action id, action label), ...))
+_GUIDE_MENU: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
+    ("🔎 Look & understand", "look", (
+        ("summary", "Summary — clean report, column types & auto insights"),
+        ("columns", "List all columns with their types"),
+        ("count_rows", "How many rows?"),
+        ("count_cols", "How many columns?"),
+        ("preview", "Show first / last rows"),
+        ("undo", "↩ Undo the last change"),
+        ("clear", "Clear previous answers"),
+    )),
+    ("🔢 Calculate & compare", "calc", (
+        ("aggregate", "Total / average / count … by group (or overall)"),
+        ("pivot", "Pivot table — rows × columns"),
+        ("correlation", "Correlation between two number columns"),
+    )),
+    ("📈 Charts", "chart", (
+        ("chart", "Chart a total / average by group or month"),
+        ("scatter", "Scatter plot — two number columns"),
+        ("histogram", "Histogram — distribution of one number"),
+    )),
+    ("🏆 Sort & top", "top", (
+        ("sort", "Sort / arrange rows"),
+        ("top_rows", "Top / bottom N rows"),
+        ("top_groups", "Top / bottom N groups (customers, products …)"),
+    )),
+    ("🔎 Filter & missing rows", "filter", (
+        ("filter", "Keep rows that match a condition"),
+        ("dropna", "Drop rows with missing values"),
+    )),
+    ("⏱ Time & growth", "time", (
+        ("growth", "Growth % (month over month / year over year)"),
+        ("running", "Running total over time"),
+        ("share", "Share of total (%)"),
+        ("forecast", "Forecast the next periods"),
+    )),
+    ("🧮 Math column (like Excel)", "math", (
+        ("math", "Add / subtract / multiply / divide two values → new column"),
+        ("ifcol", "IF condition then A else B → new column"),
+        ("days", "Days between two dates → new column"),
+    )),
+    ("🧹 Clean & fix", "clean", (
+        ("dedupe", "Remove duplicate rows"),
+        ("fill", "Fill missing values"),
+        ("replace", "Find & replace values"),
+        ("round", "Round a column"),
+        ("convert", "Convert a column's type (number / date / text / yes-no)"),
+        ("fuzzy", "Find / merge similar spellings (typos)"),
+        ("neardup", "Find / remove near-duplicate rows"),
+    )),
+    ("🛠 Columns & text", "cols", (
+        ("rename", "Rename a column"),
+        ("keep", "Keep only some columns"),
+        ("dropcols", "Drop columns"),
+        ("split", "Split one column into several"),
+        ("mergecol", "Merge columns into one"),
+        ("rank", "Rank rows by a number"),
+    )),
+    ("🔗 Join another file", "join", (
+        ("join", "Join another uploaded file (XLOOKUP style)"),
+    )),
 )
+
+_ALL_GUIDE_ACTIONS: dict[str, str] = {
+    action: label for _cat, _cid, acts in _GUIDE_MENU for action, label in acts
+}
 
 
 def _guided_builder(session: DataSession) -> None:
-    """Point-and-click command builder: pick options from lists, DataButler writes the command."""
+    """Point-and-click command builder covering every DataButler feature (no typing needed)."""
     df = session.df
     serial = st.session_state.serial
     numeric, dates, others = _column_roles(df)
     all_cols = [str(c) for c in df.columns]
-    measure_opts = numeric or all_cols
-    group_opts: list[tuple[str, str]] = [(name, _quote_col(name)) for name in others]
-    if dates:
-        for part, label in (("month", "Month"), ("week", "Week"), ("day", "Day"), ("quarter", "Quarter"), ("year", "Year")):
-            group_opts.append((f"📅 {label} (from a date column)", part))
-    if not group_opts:
-        group_opts = [(c, _quote_col(c)) for c in all_cols]
+    numeric_opts = numeric or all_cols
+    period_labels = [label for _, label in gd.PERIOD_CHOICES]
+    period_map = {label: part for part, label in gd.PERIOD_CHOICES}
 
-    with st.expander("🧭 Point & click - no typing needed", expanded=not st.session_state.messages):
-        st.caption("Pick what you want and choose your columns from the lists, then press **Run**. "
-                   "The command is written for you and shown in the chat.")
-        labels = [label for label, _ in _GUIDE_GOALS]
-        goal_label = st.selectbox("What do you want to do?", labels, key=f"guide_goal_{serial}")
-        goal = dict(_GUIDE_GOALS)[goal_label]
+    group_opts: list[tuple[str, str]] = [(name, gd.q(name)) for name in all_cols]
+    if dates:
+        for part, label in gd.PERIOD_CHOICES:
+            group_opts.append((f"{label} (from a date column)", part))
+    group_labels = [lab for lab, _ in group_opts]
+    group_tokens = dict(group_opts)
+
+    def key(name: str) -> str:
+        return f"guide_{name}_{serial}"
+
+    def operand(side: str, default_idx: int) -> tuple[str, Any]:
+        choices = list(numeric_opts) + ["🔢 Type a number instead…"]
+        sel = st.selectbox(f"{side} value", choices, index=min(default_idx, len(choices) - 1), key=key(f"math_{side}_col"))
+        if sel == "🔢 Type a number instead…":
+            num = st.number_input(f"{side} number", value=1.0, step=1.0, key=key(f"math_{side}_num"))
+            return ("num", float(num))
+        return ("col", sel)
+
+    with st.expander("🧭 Point & click — no typing needed (every feature)", expanded=not st.session_state.messages):
+        st.caption("Choose a category, choose an action, pick your columns from the lists and press **▶ Run**. "
+                   "DataButler writes the command for you and shows it in the chat.")
+        cat_labels = [lab for lab, _, _ in _GUIDE_MENU]
+        cat_label = st.selectbox("What do you want to do?", cat_labels, key=f"guide_goal_{serial}")
+        cat_id, actions = next((cid, acts) for lab, cid, acts in _GUIDE_MENU if lab == cat_label)
+        act_labels = [lab for _, lab in actions]
+        act_label = st.selectbox("Choose an action", act_labels, key=key(f"action_{cat_id}"))
+        action = next(aid for aid, lab in actions if lab == act_label)
+
         cmd: str | None = None
         ready = True
+        hint: str | None = None
 
-        if goal in {"summary", "dedupe"}:
-            cmd = "summary" if goal == "summary" else "remove duplicates"
+        def need_hint(msg: str) -> None:
+            nonlocal ready, hint
+            ready = False
+            hint = msg
 
-        elif goal in {"total", "chart", "top"}:
+        # -------------------------------- look ----------------------------------
+        if action == "summary":
+            cmd = gd.summary()
+        elif action == "columns":
+            cmd = gd.columns_list()
+        elif action == "count_rows":
+            cmd = gd.count_rows()
+        elif action == "count_cols":
+            cmd = gd.count_columns()
+        elif action == "undo":
+            cmd = gd.undo()
+        elif action == "clear":
+            cmd = gd.clear_results()
+        elif action == "preview":
             c1, c2 = st.columns(2)
-            if goal == "top":
-                n = c1.number_input("How many?", min_value=1, max_value=50, value=5, step=1, key=f"guide_n_{serial}")
-                g_label = c2.selectbox(
-                    "Which group?", [label for label, _ in group_opts], key=f"guide_group_{serial}",
-                )
-                g_expr = dict(group_opts)[g_label]
-                m_label = c1.selectbox("Which number?", measure_opts, key=f"guide_measure_{serial}")
-                cmd = f"top {int(n)} {g_expr} by {_quote_col(m_label)}"
-            else:
-                m_label = c1.selectbox("Which number?", measure_opts, key=f"guide_measure_{serial}")
-                g_label = c2.selectbox(
-                    "Group by", [label for label, _ in group_opts], key=f"guide_group_{serial}",
-                )
-                g_expr = dict(group_opts)[g_label]
-                prefix = "chart total" if goal == "chart" else "total"
-                cmd = f"{prefix} {_quote_col(m_label)} by {g_expr}"
+            which = c1.selectbox("Which rows?", ["First rows (top)", "Last rows (bottom)"], key=key("preview_which"))
+            n = c2.number_input("How many rows?", min_value=1, max_value=1000, value=10, step=1, key=key("preview_n"))
+            cmd = gd.preview(int(n), tail=which.startswith("Last"))
 
-        elif goal == "filter":
-            c1, c2, c3 = st.columns([2, 1.2, 1.8])
-            col = c1.selectbox("Column", all_cols, key=f"guide_fcol_{serial}")
-            op = c2.selectbox(
-                "Condition", ["=", "contains", ">", ">=", "<", "<=", "!="], key=f"guide_fop_{serial}",
-            )
-            val = c3.text_input("Value", placeholder="e.g. Dhaka or 1000", key=f"guide_fval_{serial}")
-            if val.strip():
-                cmd = f'filter {_quote_col(col)} {op} "{val.strip().replace(chr(34), "")}"'
-            else:
-                ready = False
-                st.caption("Type a value in the box above (for example a region name or a number).")
-
-        elif goal == "fill":
+        # ------------------------------ calculate --------------------------------
+        elif action == "aggregate":
             c1, c2 = st.columns(2)
-            col = c1.selectbox("Which column has missing values?", all_cols, key=f"guide_fillcol_{serial}")
-            method = c2.selectbox(
-                "Fill with", ["auto", "0", "mean", "median", "mode"], key=f"guide_fillhow_{serial}",
-                format_func=lambda m: {
-                    "auto": "Auto (best guess for the column)",
-                    "0": "0 (zero)",
-                    "mean": "Mean (average)",
-                    "median": "Median (middle value)",
-                    "mode": "Mode (most common value)",
-                }.get(m, m),
-            )
-            cmd = f"fill missing in {_quote_col(col)} with {method}"
+            agg_labels = [lab for _, lab in gd.AGG_CHOICES]
+            agg_label = c1.selectbox("What to calculate", agg_labels, key=key("agg"))
+            agg = next(aid for aid, lab in gd.AGG_CHOICES if lab == agg_label)
+            if agg == "count":
+                measure_choices = ["— all rows —"] + all_cols
+            else:
+                measure_choices = numeric_opts
+            measure_label = c2.selectbox("Which column?", measure_choices, key=key("measure"))
+            measure = None if measure_label == "— all rows —" else measure_label
+            groups = st.multiselect("Group by (optional — pick one or more; leave empty for one overall number)",
+                                    group_labels, key=key("groups"))
+            if agg == "count" and measure is None and not groups:
+                cmd = gd.count_rows()
+            else:
+                cmd = gd.aggregate(agg, measure, [group_tokens[x] for x in groups])
+        elif action == "pivot":
+            c1, c2 = st.columns(2)
+            measure = c1.selectbox("Which number column to summarize?", numeric_opts, key=key("pivot_measure"))
+            agg_labels = [lab for _, lab in gd.AGG_CHOICES]
+            agg_label = c2.selectbox("What to calculate", agg_labels, key=key("pivot_agg"))
+            agg = next(aid for aid, lab in gd.AGG_CHOICES if lab == agg_label)
+            row_label = c1.selectbox("Rows (down the side)", group_labels, key=key("pivot_row"))
+            col_label = c2.selectbox("Columns (across the top)", group_labels,
+                                     index=min(1, len(group_labels) - 1), key=key("pivot_col"))
+            if row_label == col_label:
+                need_hint("Pick two different fields for rows and columns.")
+            else:
+                cmd = gd.pivot(agg, measure, group_tokens[row_label], group_tokens[col_label])
+        elif action == "correlation":
+            c1, c2 = st.columns(2)
+            a = c1.selectbox("First number column", numeric_opts, key=key("corr_a"))
+            b = c2.selectbox("Second number column", numeric_opts, index=min(1, len(numeric_opts) - 1), key=key("corr_b"))
+            if a == b:
+                need_hint("Pick two different number columns.")
+            else:
+                cmd = gd.correlation(a, b)
+
+        # -------------------------------- charts --------------------------------
+        elif action == "chart":
+            c1, c2 = st.columns(2)
+            type_labels = [lab for _, lab in gd.CHART_TYPES]
+            type_label = c1.selectbox("Chart type", type_labels, key=key("chart_type"))
+            ctype = next(tid for tid, lab in gd.CHART_TYPES if lab == type_label)
+            agg_labels = [lab for _, lab in gd.AGG_CHOICES]
+            agg_label = c2.selectbox("What to calculate", agg_labels, key=key("chart_agg"))
+            agg = next(aid for aid, lab in gd.AGG_CHOICES if lab == agg_label)
+            measure = c1.selectbox("Which number column?", numeric_opts, key=key("chart_measure"))
+            g_label = c2.selectbox("By which group?", group_labels, key=key("chart_group"))
+            cmd = gd.chart(ctype, agg, measure, group_tokens[g_label])
+        elif action == "scatter":
+            c1, c2 = st.columns(2)
+            y = c1.selectbox("Y — vertical (up/down)", numeric_opts, key=key("scatter_y"))
+            x = c2.selectbox("X — horizontal (left/right)", numeric_opts, index=min(1, len(numeric_opts) - 1), key=key("scatter_x"))
+            if x == y:
+                need_hint("Pick two different number columns.")
+            else:
+                cmd = gd.scatter(y, x)
+        elif action == "histogram":
+            col = st.selectbox("Which number column?", numeric_opts, key=key("hist_col"))
+            cmd = gd.histogram(col)
+
+        # ------------------------------ sort / top -------------------------------
+        elif action == "sort":
+            c1, c2 = st.columns(2)
+            col = c1.selectbox("Sort by column", all_cols, key=key("sort_col"))
+            dir_label = c2.selectbox("Order", ["Ascending — oldest / A→Z / smallest first", "Descending — newest / Z→A / biggest first"],
+                                     key=key("sort_dir"))
+            cmd = gd.sort(col, "desc" if dir_label.startswith("Descending") else "asc")
+        elif action == "top_rows":
+            c1, c2, c3 = st.columns(3)
+            n = c1.number_input("How many rows?", min_value=1, max_value=1000, value=5, step=1, key=key("topr_n"))
+            col = c2.selectbox("By which column?", all_cols, key=key("topr_col"))
+            which = c3.selectbox("Show", ["Top / biggest first", "Bottom / smallest first"], key=key("topr_dir"))
+            cmd = gd.top_rows(int(n), col, "asc" if which.startswith("Bottom") else "desc")
+        elif action == "top_groups":
+            c1, c2 = st.columns(2)
+            n = c1.number_input("How many groups?", min_value=1, max_value=100, value=5, step=1, key=key("topg_n"))
+            which = c2.selectbox("Show", ["Top / biggest first", "Bottom / smallest first"], key=key("topg_dir"))
+            agg_labels = [lab for _, lab in gd.AGG_CHOICES]
+            agg_label = c1.selectbox("Ranked by", agg_labels, key=key("topg_agg"))
+            agg = next(aid for aid, lab in gd.AGG_CHOICES if lab == agg_label)
+            measure = c2.selectbox("Which number column?", numeric_opts, key=key("topg_measure"))
+            g_label = c1.selectbox("Which group?", group_labels, key=key("topg_group"))
+            cmd = gd.top_groups(int(n), group_tokens[g_label], measure, agg, "asc" if which.startswith("Bottom") else "desc")
+
+        # -------------------------------- filter --------------------------------
+        elif action == "filter":
+            f_opts: list[tuple[str, str]] = [(name, gd.q(name)) for name in all_cols]
+            if dates:
+                for part, label in gd.PERIOD_CHOICES:
+                    f_opts.append((f"{label} (date part)", part))
+            f_labels = [lab for lab, _ in f_opts]
+            f_tokens = dict(f_opts)
+            c1, c2 = st.columns(2)
+            col_label = c1.selectbox("Column", f_labels, key=key("fcol"))
+            op_labels = [lab for _, lab in gd.FILTER_OPS]
+            op_label = c2.selectbox("Condition", op_labels, key=key("fop"))
+            op = next(oid for oid, lab in gd.FILTER_OPS if lab == op_label)
+            val = ""
+            if op not in gd.EMPTY_OPS:
+                placeholder = "e.g. Dhaka, or Dhaka, Sylhet" if op in {"in", "not in"} else "e.g. Dhaka or 1000 or 2024-03"
+                val = st.text_input("Value", placeholder=placeholder, key=key("fval"))
+                if not val.strip():
+                    need_hint("Type a value to compare with (or choose an 'is empty' condition).")
+            if ready:
+                cmd = gd.filter_rows(f_tokens[col_label], op, val)
+        elif action == "dropna":
+            cols = st.multiselect("Columns (leave empty = check all columns)", all_cols, key=key("dropna_cols"))
+            cmd = gd.drop_missing(cols)
+
+        # ------------------------------- time -----------------------------------
+        elif action in {"growth", "running", "forecast"}:
+            c1, c2 = st.columns(2)
+            measure = c1.selectbox("Which number column?", numeric_opts, key=key(f"{action}_measure"))
+            period_label = c2.selectbox("Time period from your date column", period_labels, key=key(f"{action}_period"))
+            period = period_map[period_label]
+            if not dates:
+                need_hint("This file has no date column, so growth / running total / forecast cannot be calculated.")
+            elif action == "growth":
+                mode = st.selectbox("Compare each period with",
+                                    ["Previous period (month over month / week over week …)",
+                                     "Same period last year (year over year)"], key=key("growth_mode"))
+                if ready:
+                    cmd = gd.growth(measure, period, yoy=mode.startswith("Same period"))
+            elif action == "running":
+                cmd = gd.running_total(measure, period)
+            else:
+                n = st.number_input("How many future periods?", min_value=1, max_value=60, value=3, step=1, key=key("forecast_n"))
+                cmd = gd.forecast(measure, period, int(n))
+        elif action == "share":
+            c1, c2 = st.columns(2)
+            measure = c1.selectbox("Which number column?", numeric_opts, key=key("share_measure"))
+            g_label = c2.selectbox("Share within which group?", group_labels, key=key("share_group"))
+            cmd = gd.share(measure, group_tokens[g_label])
+
+        # -------------------------------- math ----------------------------------
+        elif action == "math":
+            c1, c2 = st.columns(2)
+            op_labels = [lab for _, lab in gd.MATH_OPS]
+            op_label = c1.selectbox("Operation", op_labels, key=key("math_op"))
+            op = next(oid for oid, lab in gd.MATH_OPS if lab == op_label)
+            left = operand("First", 0)
+            right = operand("Second", min(1, len(numeric_opts) - 1))
+            auto_name = gd.unique_name(gd.auto_math_name(left, op, right), all_cols)
+            name = st.text_input("New column name (optional — leave empty to use the suggestion)",
+                                 placeholder=f"e.g. {auto_name}", key=key("math_name"))
+            clean_name = name.strip()
+            if clean_name and clean_name.casefold() in {c.casefold() for c in all_cols}:
+                need_hint(f"A column called '{clean_name}' already exists — pick another name or leave it empty.")
+            elif ready:
+                cmd = gd.math_column(clean_name or None, left, op, right, existing=all_cols)
+        elif action == "ifcol":
+            c1, c2 = st.columns(2)
+            col = c1.selectbox("Check column", all_cols, key=key("if_col"))
+            op_labels = [lab for _, lab in gd.FILTER_OPS]
+            op_label = c2.selectbox("Condition", op_labels, key=key("if_op"))
+            op = next(oid for oid, lab in gd.FILTER_OPS if lab == op_label)
+            val = ""
+            if op not in gd.EMPTY_OPS:
+                val = c2.text_input("Compare with", placeholder="e.g. 50000 or Dhaka", key=key("if_val"))
+                if not val.strip():
+                    need_hint("Type the value to compare with.")
+            c3, c4 = st.columns(2)
+            then_val = c3.text_input("Then (true) value", placeholder="e.g. High or Yes", key=key("if_then"))
+            else_val = c4.text_input("Else (false) value", placeholder="e.g. Low or No", key=key("if_else"))
+            if ready and (not then_val.strip() or not else_val.strip()):
+                need_hint("Type what to put when the condition is true and when it is false.")
+            if ready:
+                auto_name = gd.unique_name(f"If {col} {op} {val}".strip(), all_cols)
+                name = st.text_input("New column name (optional)", placeholder=f"e.g. {auto_name}", key=key("if_name"))
+                clean_name = name.strip()
+                if clean_name and clean_name.casefold() in {c.casefold() for c in all_cols}:
+                    need_hint(f"A column called '{clean_name}' already exists — pick another name or leave it empty.")
+                else:
+                    cmd = gd.if_column(clean_name or None, col, op, val, then_val.strip(), else_val.strip(), existing=all_cols)
+        elif action == "days":
+            if len(dates) < 2:
+                need_hint("This needs two date columns in your file.")
+            else:
+                c1, c2 = st.columns(2)
+                start = c1.selectbox("Start date column", dates, key=key("days_start"))
+                end = c2.selectbox("End date column", dates, index=min(1, len(dates) - 1), key=key("days_end"))
+                if start == end:
+                    need_hint("Pick two different date columns.")
+                else:
+                    auto_name = gd.unique_name(f"Days {start} to {end}", all_cols)
+                    name = st.text_input("New column name (optional)", placeholder=f"e.g. {auto_name}", key=key("days_name"))
+                    clean_name = name.strip()
+                    if clean_name and clean_name.casefold() in {c.casefold() for c in all_cols}:
+                        need_hint(f"A column called '{clean_name}' already exists — pick another name or leave it empty.")
+                    else:
+                        cmd = gd.days_between(clean_name or None, start, end, existing=all_cols)
+
+        # ------------------------------- clean ----------------------------------
+        elif action == "dedupe":
+            cols = st.multiselect("Columns to check (leave empty = whole row)", all_cols, key=key("dedupe_cols"))
+            cmd = gd.dedupe(cols)
+        elif action == "fill":
+            c1, c2 = st.columns([2, 1.4])
+            cols = c1.multiselect("Which columns? (leave empty = all columns)", all_cols, key=key("fill_cols"))
+            how_labels = [lab for _, lab in gd.FILL_MODES]
+            how_label = c2.selectbox("Fill with", how_labels, key=key("fill_how"))
+            how = next(hid for hid, lab in gd.FILL_MODES if lab == how_label)
+            cmd = gd.fill_missing(cols, how)
+        elif action == "replace":
+            c1, c2, c3 = st.columns([1.4, 1.4, 1.2])
+            old = c1.text_input("Find this text", placeholder="e.g. Dhaka ", key=key("rep_old"))
+            new = c2.text_input("Replace with (empty = blank)", placeholder="e.g. Dhaka", key=key("rep_new"))
+            target = c3.selectbox("In column", ["— all columns —"] + all_cols, key=key("rep_col"))
+            if not old.strip():
+                need_hint("Type the text you want to find and replace.")
+            else:
+                cmd = gd.replace_values(old, new, None if target.startswith("—") else target)
+        elif action == "round":
+            c1, c2 = st.columns(2)
+            col = c1.selectbox("Which number column?", numeric_opts, key=key("round_col"))
+            decimals = c2.number_input("Decimals (0 = whole number)", min_value=0, max_value=6, value=0, step=1, key=key("round_n"))
+            cmd = gd.round_column(col, int(decimals))
+        elif action == "convert":
+            c1, c2 = st.columns(2)
+            col = c1.selectbox("Which column?", all_cols, key=key("conv_col"))
+            kinds_labels = [lab for _, lab in gd.CONVERT_KINDS]
+            kind_label = c2.selectbox("Convert to", kinds_labels, key=key("conv_kind"))
+            kind = next(kid for kid, lab in gd.CONVERT_KINDS if lab == kind_label)
+            cmd = gd.convert_column(col, kind)
+        elif action == "fuzzy":
+            c1, c2 = st.columns(2)
+            mode = c1.selectbox("What should happen?",
+                                ["Show suggestions only (find fuzzy values)", "Apply / merge the suggested spellings"],
+                                key=key("fuzzy_mode"))
+            cols = c2.multiselect("Columns (leave empty = auto)", all_cols, key=key("fuzzy_cols"))
+            cmd = gd.fuzzy_values(cols, apply=mode.startswith("Apply"))
+        elif action == "neardup":
+            mode = st.selectbox("What should happen?",
+                                ["Find near-duplicate rows (show pairs)", "Remove near-duplicate rows (keep the most complete)"],
+                                key=key("neardup_mode"))
+            cmd = gd.near_duplicates(remove=mode.startswith("Remove"))
+
+        # ------------------------------- columns --------------------------------
+        elif action == "rename":
+            c1, c2 = st.columns(2)
+            old = c1.selectbox("Which column?", all_cols, key=key("ren_old"))
+            new = c2.text_input("New name", key=key("ren_new"))
+            if not new.strip():
+                need_hint("Type the new column name.")
+            elif new.strip().casefold() in {c.casefold() for c in all_cols}:
+                need_hint(f"'{new.strip()}' already exists — choose a different name.")
+            else:
+                cmd = gd.rename_column(old, new)
+        elif action == "keep":
+            cols = st.multiselect("Columns to keep", all_cols, key=key("keep_cols"))
+            if not cols:
+                need_hint("Pick at least one column to keep.")
+            else:
+                cmd = gd.keep_columns(cols)
+        elif action == "dropcols":
+            cols = st.multiselect("Columns to drop", all_cols, key=key("drop_cols"))
+            if not cols:
+                need_hint("Pick at least one column to drop.")
+            elif len(cols) >= len(all_cols):
+                need_hint("Keep at least one column.")
+            else:
+                cmd = gd.drop_columns(cols)
+        elif action == "split":
+            c1, c2 = st.columns(2)
+            col = c1.selectbox("Column to split", all_cols, key=key("split_col"))
+            d_labels = [lab for _, lab in gd.SPLIT_DELIMS] + ["Other (type it)"]
+            d_label = c2.selectbox("Separated by", d_labels, key=key("split_delim"))
+            delim = next(did for did, lab in gd.SPLIT_DELIMS if lab == d_label) if d_label != "Other (type it)" else "custom"
+            custom = None
+            if delim == "custom":
+                custom = st.text_input("Separator (e.g. ; or /)", max_chars=8, key=key("split_custom"))
+                if not custom:
+                    need_hint("Type the separator character.")
+            names = st.text_input("New column names (comma separated)", placeholder="e.g. First, Last", key=key("split_names"))
+            name_list = [n.strip() for n in names.replace(";", ",").split(",") if n.strip()]
+            if ready and len(name_list) < 2:
+                need_hint("Type at least two new column names separated by a comma.")
+            elif ready:
+                cmd = gd.split_column(col, delim, name_list, custom)
+        elif action == "mergecol":
+            cols = st.multiselect("Columns to merge (in order)", all_cols, key=key("merge_cols"))
+            c1, c2 = st.columns(2)
+            s_labels = [lab for _, lab in gd.MERGE_SEPS] + ["Other (type it)"]
+            s_label = c1.selectbox("Join with", s_labels, key=key("merge_sep"))
+            sep = next(sid for sid, lab in gd.MERGE_SEPS if lab == s_label) if s_label != "Other (type it)" else "custom"
+            custom = None
+            if sep == "custom":
+                custom = c2.text_input("Separator text", max_chars=8, key=key("merge_custom"))
+                if not custom:
+                    need_hint("Type the separator text.")
+            new_name = c2.text_input("New column name", placeholder="e.g. Full Name", key=key("merge_name"))
+            if len(cols) < 2:
+                need_hint("Pick at least two columns to merge.")
+            elif not new_name.strip():
+                need_hint("Type a name for the new merged column.")
+            elif new_name.strip().casefold() in {c.casefold() for c in all_cols}:
+                need_hint(f"'{new_name.strip()}' already exists — choose a different name.")
+            elif ready:
+                cmd = gd.merge_columns(cols, sep, new_name, custom)
+        elif action == "rank":
+            c1, c2 = st.columns(2)
+            col = c1.selectbox("Rank by which column?", numeric_opts, key=key("rank_col"))
+            dir_label = c2.selectbox("Best rank =", ["Biggest / newest number → 1", "Smallest / oldest number → 1"], key=key("rank_dir"))
+            cmd = gd.rank_column(col, "asc" if dir_label.startswith("Smallest") else "desc")
+
+        # -------------------------------- join ----------------------------------
+        elif action == "join":
+            extras = [
+                n for n in (st.session_state.get("extra_files") or [])
+                if n != (st.session_state.get("display_name") or "")
+            ]
+            if session.big:
+                need_hint("Joining is not available in big-file mode. Use a normal-size file.")
+            elif not extras:
+                need_hint("Upload the second file together with your main file in the sidebar ('Upload your file(s)'), "
+                          "then come back here — it will appear in the list to join.")
+            else:
+                c1, c2 = st.columns(2)
+                file = c1.selectbox("File with extra columns", extras, key=key("join_file"))
+                kcol = c2.selectbox("Match rows using column", all_cols, key=key("join_key"))
+                how_labels = [lab for _, lab in gd.JOIN_HOWS]
+                how_label = st.selectbox("Join type", how_labels, key=key("join_how"))
+                how = next(hid for hid, lab in gd.JOIN_HOWS if lab == how_label)
+                if not session.big:
+                    cmd = gd.join_file(file, kcol, how)
 
         if cmd:
             st.caption(f"Command: `{cmd}`")
+        if hint:
+            st.caption("ℹ️ " + hint)
         if st.button("▶ Run", key=f"guide_run_{serial}", type="primary", width="stretch", disabled=not (ready and cmd)):
             _handle_command(cmd or "")
             st.rerun()

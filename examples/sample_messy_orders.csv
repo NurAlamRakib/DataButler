@@ -1,0 +1,67 @@
+﻿ACME ONLINE ORDERS EXPORT
+Generated: 12/03/2025 by order system
+
+order id;order_date;city;amount;status
+ORD-5000;2025-04-29;Khulna;17712;pending
+ORD-5001;28/02/2025;sylhet;12048;Pending
+ORD-5002;2025-03-27;dhaka;17099;delivered
+ORD-5003;27 Feb 2025;sylhet;9,153.00;Pending
+ORD-5004;09/01/2025;sylhet;20,982.00;delivered
+ORD-5005;31/01/2025;Dhaka;4377;Pending
+ORD-5006;04 Feb 2025;Sylhet;23051;Pending
+ORD-5007;2025-03-01; DHAKA ;17,457.00;pending
+ORD-5008;05 Feb 2025;Khulna;15,148.00;pending
+ORD-5009;19 Jan 2025;Khulna ;17,296.00;Pending
+ORD-5010;09 Mar 2025;Dhaka;21,025.00;delivered
+ORD-5011;22/02/2025;dhaka;22170;delivered
+ORD-5012;15/03/2025;sylhet;24,861.00;Pending
+ORD-5013;26 Mar 2025;Dhaka;10,098.00;Cancelled
+ORD-5014;2025-02-13;Khulna;6039;Cancelled
+ORD-5015;14/03/2025;sylhet;22,483.00;Delivered
+ORD-5016;02/03/2025;Sylhet;18900;Pending
+ORD-5017;2025-03-22;sylhet;9052;pending
+ORD-5018;27 Feb 2025;Sylhet;N/A;Pending
+ORD-5019;2025-01-14;Dhaka;6013;Delivered
+ORD-5000;02/01/2025;Dhaka;1,500.00;Delivered
+ORD-5020;2025-01-19;Khulna ;10739;pending
+ORD-5021;2025-03-23;Khulna;17633;Delivered
+ORD-5022;19/04/2025;Sylhet;2,272.00;Delivered
+ORD-5023;2025-02-02;Khulna;17183;Delivered
+ORD-5024;2025-04-12;Khulna;23300;Delivered
+ORD-5025;23 Feb 2025;sylhet;20,564.00;Pending
+ORD-5026;07 Feb 2025;Sylhet;11624;Delivered
+ORD-5027;13/02/2025;sylhet;23719;delivered
+ORD-5028;26/04/2025;Khulna;14328;Delivered
+ORD-5029;10 Jan 2025;Sylhet;14823;Delivered
+ORD-5030;28/01/2025;sylhet;4,567.00;Pending
+ORD-5031;21/02/2025;Khulna ;10471;delivered
+ORD-5032;08 Apr 2025;sylhet;4825;Delivered
+ORD-5033;2025-04-25;Dhaka;9,814.00;pending
+ORD-5034;23/04/2025;Sylhet;874.00;pending
+ORD-5035;07/03/2025;sylhet;13,352.00;delivered
+ORD-5036;2025-02-07;Sylhet;4076;Pending
+ORD-5037;18 Feb 2025;sylhet;N/A;pending
+ORD-5038;03/02/2025;Khulna ;15852;Pending
+ORD-5039;09/02/2025;Khulna;20210;delivered
+ORD-5040;21 Feb 2025;Khulna;23,812.00;Cancelled
+ORD-5041;27 Jan 2025;Khulna ;18081;delivered
+ORD-5042;14 Apr 2025;dhaka;18157;delivered
+ORD-5043;2025-03-16; DHAKA ;10556;Pending
+ORD-5044;16 Apr 2025; DHAKA ;18,856.00;pending
+ORD-5045;02 Mar 2025;Sylhet;9729;Cancelled
+ORD-5046;06/02/2025;Khulna;20,317.00;Pending
+ORD-5047;09/01/2025;Khulna ;16,334.00;Cancelled
+ORD-5048;02/02/2025;Sylhet;21209;pending
+ORD-5049;2025-04-30;Khulna ;22819;Cancelled
+ORD-5050;17 Apr 2025;sylhet;5898;Delivered
+ORD-5051;21/01/2025; DHAKA ;17767;Delivered
+ORD-5052;2025-03-10;Dhaka;17679;delivered
+ORD-5053;22 Feb 2025; DHAKA ;1,057.00;Delivered
+ORD-5054;05 Mar 2025;Khulna;15,254.00;Pending
+ORD-5055;05 Apr 2025;sylhet;10,761.00;Pending
+ORD-5056;2025-03-24;dhaka;N/A;Delivered
+ORD-5057;2025-04-02;Khulna;16636;delivered
+ORD-5058;26 Apr 2025;Dhaka;23,796.00;pending
+ORD-5059;05 Feb 2025;sylhet;6232;pending
+
+NOTE: amounts are in BDT and include VAT where applicable

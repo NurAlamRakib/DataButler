@@ -1,0 +1,397 @@
+"""Streamlit web app for DataButler.
+
+Run with:  databutler ui      (or:  streamlit run databutler/ui.py)
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import tempfile
+import uuid
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import pandas as pd  # noqa: E402
+import streamlit as st  # noqa: E402
+
+from databutler.clean import fmt_num  # noqa: E402
+from databutler.commands import COMMAND_HELP, CommandError, DataSession, describe_dataframe  # noqa: E402
+from databutler.ingest import IngestError  # noqa: E402
+
+st.set_page_config(page_title="DataButler - one command data cleaner", page_icon=":bar_chart:", layout="wide")
+
+UPLOAD_TYPES = ["xlsx", "xlsm", "xls", "csv", "tsv", "txt", "json", "jsonl", "parquet"]
+DEMO_PATH = Path(__file__).resolve().parent.parent / "examples" / "sample_messy_sales.xlsx"
+
+APP_CSS = """
+<style>
+    .block-container {padding-top: 2.2rem; padding-bottom: 6rem; max-width: 1250px;}
+    section[data-testid="stSidebar"] {min-width: 310px;}
+    .db-hero {font-size: 2.6rem; font-weight: 800; color: #1F3864; margin-bottom: 0.1rem;}
+    .db-sub {font-size: 1.1rem; color: #555; margin-bottom: 1.2rem;}
+    div[data-testid="stMetric"] {background: #F4F8FD; border: 1px solid #DCE7F5; border-radius: 10px; padding: 10px 14px;}
+</style>
+"""
+
+
+# ---------------------------------------------------------------------------
+# State helpers
+# ---------------------------------------------------------------------------
+
+def _init_state() -> None:
+    st.session_state.setdefault("messages", [])
+    st.session_state.setdefault("session", None)
+    st.session_state.setdefault("serial", 0)
+    st.session_state.setdefault("file_ident", None)
+    st.session_state.setdefault("display_name", None)
+    st.session_state.setdefault("report_cache", None)
+
+
+def _load_session(path: Path, *, ident: str, display_name: str, sheet: str | None = None) -> None:
+    with st.spinner("Reading and cleaning your file ..."):
+        session = DataSession(path, sheet=sheet, output_dir=path.parent, relative_base=path.parent)
+    st.session_state.session = session
+    st.session_state.file_ident = ident
+    st.session_state.display_name = display_name
+    st.session_state.messages = []
+    st.session_state.report_cache = None
+    st.session_state.serial = int(st.session_state.get("serial", 0)) + 1
+
+
+def _handle_command(text: str) -> None:
+    text = (text or "").strip()
+    if not text:
+        return
+    session: DataSession = st.session_state.session
+    st.session_state.messages.append({"role": "user", "text": text})
+    try:
+        results = session.execute(text)
+        for res in results:
+            st.session_state.messages.append({"role": "assistant", "result": res})
+    except CommandError as exc:
+        st.session_state.messages.append({"role": "assistant", "error": str(exc)})
+    except Exception as exc:  # never crash the page because of a weird command
+        st.session_state.messages.append({"role": "assistant", "error": f"Something went wrong: {exc}"})
+    st.session_state.report_cache = None
+
+
+def _report_bytes(session: DataSession) -> bytes:
+    stamp = (
+        id(session), len(st.session_state.messages), bool(session.modified), len(session.results),
+        len(session.df), len(session.df.columns),
+    )
+    cache = st.session_state.get("report_cache")
+    if cache and cache[0] == stamp:
+        return cache[1]
+    data = session.report_bytes()
+    st.session_state.report_cache = (stamp, data)
+    return data
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+
+def _render_chart(df: pd.DataFrame, chart: dict) -> None:
+    ctype = chart.get("type", "column")
+    x = chart.get("x") or str(df.columns[0])
+    series = [s for s in chart.get("series", []) if s in df.columns] or [str(c) for c in df.columns[1:2]]
+    y = series[0] if len(series) == 1 else series
+    try:
+        if ctype == "scatter":
+            st.scatter_chart(df, x=x, y=series[0], height=340)
+        elif ctype in {"pie", "doughnut"}:
+            d = df[[x, series[0]]].dropna()
+            fig, ax = plt.subplots(figsize=(6.4, 3.5), dpi=130)
+            vals = pd.to_numeric(d[series[0]], errors="coerce").fillna(0).to_numpy()
+            wedges, _texts, autotexts = ax.pie(
+                vals, labels=None, autopct="%1.1f%%", startangle=90, pctdistance=0.78,
+                wedgeprops=({"width": 0.42, "edgecolor": "white"} if ctype == "doughnut" else {"edgecolor": "white"}),
+                colors=plt.get_cmap("tab20").colors[: len(vals)],
+            )
+            for t in autotexts:
+                t.set_fontsize(8)
+                t.set_color("white")
+                t.set_fontweight("bold")
+            ax.axis("equal")
+            ax.legend([str(v) for v in d[x]], loc="center left", bbox_to_anchor=(1.0, 0.5), frameon=False, fontsize=8)
+            ax.set_title(str(chart.get("title", ""))[:90], fontsize=10, fontweight="bold")
+            st.pyplot(fig, clear_figure=True)
+        elif ctype == "line":
+            st.line_chart(df, x=x, y=y, height=320)
+        elif ctype == "area":
+            st.area_chart(df, x=x, y=y, height=320)
+        elif ctype == "bar":
+            st.bar_chart(df, x=x, y=y, horizontal=True, height=340)
+        else:
+            st.bar_chart(df, x=x, y=y, height=340)
+    except Exception as exc:  # charts are a convenience; the table below is the source of truth
+        st.caption(f"(Chart preview not available: {exc})")
+
+
+def _render_result(res) -> None:
+    if res.kind == "scalar":
+        val = "no values" if res.value is None else fmt_num(res.value)
+        st.metric(res.title, val)
+        if res.message and "where" in res.message:
+            st.caption(res.message)
+        return
+    if res.kind in {"table", "chart"} and res.df is not None:
+        if res.chart:
+            _render_chart(res.df, res.chart)
+        st.markdown(f"**{res.title}**")
+        st.dataframe(res.df, hide_index=True)
+        bits = [res.message] if res.message else []
+        if res.chart:
+            bits.append(f"Chart type: {res.chart.get('type')} - also saved as a native Excel chart in the report.")
+        if bits:
+            st.caption("  ".join(bits))
+        return
+    if res.kind == "summary":
+        st.markdown("**Data summary**")
+        lines = [ln for ln in (res.message or "").split("\n") if ln.strip()]
+        if lines:
+            st.markdown("\n".join(f"- {ln}" for ln in lines))
+        if res.df is not None:
+            st.dataframe(res.df, hide_index=True)
+        return
+    if res.kind == "save":
+        st.success(res.message)
+        return
+    text = res.message or ""
+    if "\n" in text:
+        st.markdown(text.replace("\n", "  \n"))
+    else:
+        st.markdown(text)
+
+
+def _render_message(msg: dict) -> None:
+    if "text" in msg:
+        st.markdown(msg["text"])
+    elif "error" in msg:
+        st.error(f"Error: {msg['error']}")
+        st.caption("Type 'help' to see examples of what you can ask.")
+    elif "result" in msg:
+        _render_result(msg["result"])
+
+
+def _suggestions(df: pd.DataFrame) -> list[str]:
+    """Build example commands from the actual columns of the uploaded file."""
+    nums: list[str] = []
+    for c in df.columns:
+        if pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c]):
+            s = pd.to_numeric(df[c], errors="coerce").dropna()
+            if len(s) and s.nunique() > 1:
+                # prefer columns with large values/ranges as the main measure
+                nums.append((float(s.max() - s.min()), str(c)))
+    nums.sort(reverse=True)
+    num_cols = [c for _, c in nums]
+    dates = [str(c) for c in df.columns if pd.api.types.is_datetime64_any_dtype(df[c])]
+    cats_all = []
+    for c in df.columns:
+        name = str(c)
+        if name in num_cols or name in dates:
+            continue
+        if pd.api.types.is_bool_dtype(df[c]):
+            continue
+        try:
+            nun = int(df[c].nunique(dropna=True))
+        except Exception:
+            continue
+        if 1 < nun <= 40:
+            cats_all.append((nun, name))
+    cats_all.sort()
+    cats = [c for _, c in cats_all]
+    out: list[str] = ["summary"]
+    if num_cols and cats:
+        n = num_cols[0]
+        c_group = cats[0]          # lowest-cardinality category (e.g. Region / Status)
+        c_top = cats[-1]           # highest-cardinality category (e.g. Customer / Product)
+        lead = "" if n.casefold().startswith(("total", "sales", "revenue", "amount")) else "total "
+        out.append(f"{lead}{n} by {c_group}")
+        if dates:
+            out.append(f"chart {lead}{n} by month")
+            try:
+                year = int(pd.to_datetime(df[dates[0]]).dt.year.max())
+                out.append(f"{lead}{n} by {c_top} where {dates[0]} >= {year}-01-01")
+            except Exception:
+                out.append(f"{lead}{n} by {c_top}")
+        else:
+            out.append(f"chart {lead}{n} by {c_group}")
+        out.append(f"top 5 {c_top} by {n}")
+    elif num_cols:
+        out.append(f"average {num_cols[0]}")
+        if dates:
+            out.append(f"chart {num_cols[0]} by month")
+    out.append("remove duplicates")
+    seen: list[str] = []
+    for s in out:
+        if s not in seen:
+            seen.append(s)
+    return seen[:6]
+
+
+# ---------------------------------------------------------------------------
+# Sidebar
+# ---------------------------------------------------------------------------
+
+def _sidebar() -> None:
+    with st.sidebar:
+        st.markdown("## DataButler")
+        st.caption("One command to clean messy data and answer questions.")
+        uploaded = st.file_uploader(
+            "Upload your file", type=UPLOAD_TYPES, key=f"uploader_{st.session_state.serial}",
+            help="Excel (.xlsx/.xls), CSV/TSV, JSON or Parquet. Multi-sheet workbooks are cleaned sheet by sheet.",
+        )
+        if uploaded is not None:
+            data = uploaded.getvalue()
+            ident = hashlib.sha1(data).hexdigest() + ":" + uploaded.name
+            if st.session_state.get("file_ident") != ident:
+                tmpdir = Path(tempfile.gettempdir()) / "databutler_ui"
+                tmpdir.mkdir(parents=True, exist_ok=True)
+                safe = re.sub(r"[^\w.\-]+", "_", uploaded.name) or "upload"
+                path = tmpdir / f"{uuid.uuid4().hex[:8]}_{safe}"
+                path.write_bytes(data)
+                try:
+                    _load_session(path, ident=ident, display_name=uploaded.name)
+                except (IngestError, Exception) as exc:
+                    st.error(f"Could not read that file: {exc}")
+
+        if st.button("Load demo file (messy sales workbook)", key="btn_demo", width="stretch"):
+            if DEMO_PATH.exists():
+                _load_session(DEMO_PATH, ident="demo", display_name=DEMO_PATH.name)
+                st.rerun()
+            else:
+                st.error("Demo file not found. Run:  python examples/make_sample.py")
+
+        session: DataSession | None = st.session_state.get("session")
+        if session is not None:
+            if len(session.sheet_names) > 1:
+                opts = session.sheet_names
+                idx = opts.index(session.active_name) if session.active_name in opts else 0
+                choice = st.selectbox("Sheet to analyse", opts, index=idx, key=f"sheetpick_{st.session_state.serial}")
+                if choice != session.active_name:
+                    base_ident = st.session_state.file_ident or "file"
+                    try:
+                        _load_session(session.path, ident=f"{base_ident}:{choice}", display_name=st.session_state.display_name or session.path.name, sheet=choice)
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Could not load sheet '{choice}': {exc}")
+            st.divider()
+            try:
+                data = _report_bytes(session)
+                st.download_button(
+                    "Download Excel report", data=data, file_name=f"{Path(st.session_state.display_name or session.path.name).stem}_report.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="btn_download", width="stretch",
+                    help="Summary + cleaned data + working data + every answer and chart you generated.",
+                )
+            except Exception as exc:
+                st.warning(f"Report could not be built yet: {exc}")
+            if st.button("Start over (clear this file)", key="btn_reset", width="stretch"):
+                for k in ("session", "file_ident", "display_name", "report_cache"):
+                    st.session_state[k] = None
+                st.session_state.messages = []
+                st.session_state.serial = int(st.session_state.get("serial", 0)) + 1
+                st.rerun()
+        with st.expander("What can I type?"):
+            st.text(COMMAND_HELP)
+
+
+# ---------------------------------------------------------------------------
+# Main area
+# ---------------------------------------------------------------------------
+
+def _welcome() -> None:
+    st.markdown('<div class="db-hero">DataButler</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="db-sub">Upload a messy Excel / CSV file. I clean it automatically - headers, dates, numbers, '
+        'duplicates, spelling - then you just type what you want in plain English.</div>',
+        unsafe_allow_html=True,
+    )
+    c1, c2, c3 = st.columns(3)
+    c1.markdown("**1. Upload**\n\nExcel, CSV or TSV. Multiple sheets and big files are fine.")
+    c2.markdown("**2. Type a command**\n\n`total amount by region`  \n`chart total amount by month`  \n`remove duplicates; fill missing in Units with median`")
+    c3.markdown("**3. Download the report**\n\nOne Excel workbook: summary, cleaned data, working data, answers and native charts.")
+    st.info("Use the sidebar to upload your file, or click **Load demo file** to try a deliberately messy sales workbook.")
+
+
+def _cleaning_card(session: DataSession, display_name: str) -> None:
+    rep = session.active.report
+    cols = st.columns(5)
+    removed = max(rep.rows_before - rep.rows_after, 0)
+    cols[0].metric("Rows", f"{rep.rows_after:,}", help=f"{rep.rows_before:,} before cleaning")
+    cols[1].metric("Columns", f"{rep.cols_after:,}", help=f"{rep.cols_before} before cleaning")
+    cols[2].metric("Cells fixed", f"{rep.cells_fixed:,}")
+    cols[3].metric("Duplicates removed", f"{rep.duplicates_removed:,}")
+    cols[4].metric("Missing cells", f"{rep.missing_after:,}", help="Left blank - nothing was invented")
+    with st.expander(f"Cleaning report & column profile  -  {rep.headline()}", expanded=False):
+        live_profile, insights = describe_dataframe(session.df)
+        fixes = {p.name: p.fixes for p in rep.columns}
+        orig_names = {p.name for p in rep.columns}
+        if "Fixes" not in live_profile.columns:
+            live_profile["Fixes"] = [
+                "; ".join(fixes.get(str(c), [])) or ("added by you" if str(c) not in orig_names else "-")
+                for c in live_profile["Column"]
+            ]
+        st.dataframe(live_profile, hide_index=True)
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**What I fixed**")
+            for line in rep.changes[:40]:
+                st.markdown(f"- {line}")
+            if len(rep.changes) > 40:
+                st.caption(f"... and {len(rep.changes) - 40} more lines (see the Excel report)")
+        with c2:
+            st.markdown("**Auto insights**")
+            for line in insights:
+                st.markdown(f"- {line}")
+            others = [s for s in session.sheets if s.name != session.active_name]
+            if others:
+                st.markdown("**Other sheets cleaned**")
+                for s in others:
+                    st.markdown(f"- {s.name}: {s.report.rows_before:,} -> {s.report.rows_after:,} rows. {s.report.headline()}")
+
+
+def _chat(session: DataSession) -> None:
+    if not st.session_state.messages:
+        st.markdown("##### Try one of these")
+        sugs = _suggestions(session.df)
+        cols = st.columns(3)
+        for i, sug in enumerate(sugs):
+            if cols[i % 3].button(sug, key=f"sug_{i}_{st.session_state.serial}", width="stretch"):
+                _handle_command(sug)
+                st.rerun()
+    for msg in st.session_state.messages:
+        with st.chat_message(msg["role"]):
+            _render_message(msg)
+    prompt = st.chat_input("Type a command, e.g. total amount by region  -  or 'help'")
+    if prompt:
+        _handle_command(prompt)
+        st.rerun()
+
+
+def main() -> None:
+    _init_state()
+    st.markdown(APP_CSS, unsafe_allow_html=True)
+    _sidebar()
+    session: DataSession | None = st.session_state.get("session")
+    if session is None:
+        _welcome()
+        return
+    display_name = st.session_state.display_name or session.path.name
+    st.markdown(f"### {display_name}")
+    st.caption(
+        f"Working on sheet **{session.active_name}**  |  {len(session.df):,} rows x {session.df.shape[1]} columns"
+        + ("  |  modified by your commands" if session.modified else "")
+        + (f"  |  {len(session.sheets)} sheets cleaned" if len(session.sheets) > 1 else "")
+    )
+    _cleaning_card(session, display_name)
+    st.divider()
+    _chat(session)
+
+
+main()

@@ -85,6 +85,7 @@ Notes for the hosted app:
 | Numbers stored as text: `"1,200.50"`, `"৳ 1,200"`, `"1200 BDT"`, `"(500)"`, `"12%"`, `"1.234,56"` | Converts to real numbers (percentages become decimals) |
 | Numbers that should stay text: leading-zero ZIPs, phone numbers, 12+ digit codes | Keeps them as text so leading zeros and `+` are not lost |
 | Dates in mixed formats: `05/01/2024`, `2024-01-15`, `5 Jan 2024`, `15.01.2024`, native Excel dates | Standardises to real dates. Ambiguous `dd/mm` vs `mm/dd` is resolved from the whole column (day-first by default) |
+| Timezone-aware timestamps: `2026-12-06 13:12:40+00:00`, `2026-12-09T10:00:00Z`, `+05:00` offsets | Converted to UTC and stored as plain Excel date/time values (Excel has no timezones) - never crashes on CSV exports from databases/APIs |
 | `N/A`, `-`, `null`, `#REF!`, blank cells | Treated as missing values (never invented or silently replaced) |
 | Category spelling variants: `Dhaka`, `dhaka`, `DHAKA ` | Merged into one consistent spelling |
 | `Yes/No`, `TRUE/FALSE`, `Y/N` | Converted to real booleans |

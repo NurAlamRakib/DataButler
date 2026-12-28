@@ -61,6 +61,7 @@ def _init_state() -> None:
     st.session_state.setdefault("report_cache", None)
     st.session_state.setdefault("extra_files", [])
     st.session_state.setdefault("ai_enabled", None)
+    st.session_state.setdefault("load_error", None)
 
 
 def _load_session(path: Path, *, ident: str, display_name: str, sheet: str | None = None) -> None:
@@ -69,6 +70,7 @@ def _load_session(path: Path, *, ident: str, display_name: str, sheet: str | Non
     st.session_state.session = session
     st.session_state.file_ident = ident
     st.session_state.display_name = display_name
+    st.session_state.load_error = None
     st.session_state.messages = []
     st.session_state.report_cache = None
     # other data files sitting next to the main file can be joined with: "join with <name> on <key>"
@@ -305,7 +307,19 @@ def _sidebar() -> None:
                 try:
                     _load_session(main_path, ident=ident, display_name=files[0].name)
                 except (IngestError, Exception) as exc:
-                    st.error(f"Could not read that file: {exc}")
+                    # A failed upload must not leave the previous file on screen: clear everything and show the error.
+                    st.session_state.session = None
+                    st.session_state.file_ident = ident
+                    st.session_state.display_name = files[0].name
+                    st.session_state.messages = []
+                    st.session_state.report_cache = None
+                    st.session_state.extra_files = []
+                    st.session_state.load_error = f"Could not read '{files[0].name}': {exc}"
+                    st.session_state.serial = int(st.session_state.get("serial", 0)) + 1
+                    st.rerun()
+
+        if st.session_state.get("load_error"):
+            st.error(st.session_state.load_error)
 
         if st.button("Load demo file (messy sales workbook)", key="btn_demo", width="stretch"):
             if DEMO_PATH.exists():
@@ -341,7 +355,7 @@ def _sidebar() -> None:
             except Exception as exc:
                 st.warning(f"Report could not be built yet: {exc}")
             if st.button("Start over (clear this file)", key="btn_reset", width="stretch"):
-                for k in ("session", "file_ident", "display_name", "report_cache", "extra_files"):
+                for k in ("session", "file_ident", "display_name", "report_cache", "extra_files", "load_error"):
                     st.session_state[k] = None
                 st.session_state.extra_files = []
                 st.session_state.messages = []
@@ -373,6 +387,12 @@ def _sidebar() -> None:
 # ---------------------------------------------------------------------------
 
 def _welcome() -> None:
+    if st.session_state.get("load_error"):
+        st.error(st.session_state["load_error"])
+        st.info(
+            "The file could not be opened, so nothing was loaded. Check that it is a real Excel/CSV/TSV/JSON file "
+            "(for CSV: comma, semicolon or tab separated with a header row) and upload it again - or click **Load demo file** to test the app."
+        )
     st.markdown('<div class="db-hero">DataButler</div>', unsafe_allow_html=True)
     st.markdown(
         '<div class="db-sub">Upload a messy Excel / CSV file. I clean it automatically - headers, dates, numbers, '

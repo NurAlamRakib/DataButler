@@ -25,7 +25,7 @@ from .analyze import (
 from .clean import (
     CleanReport, CleanedSheet, SENTINELS, YES_VALUES, NO_VALUES, _TOTAL_LABEL, _NOTE_WORDS, _build_insights,
     _clean_column_names, _detect_dayfirst, _make_unique, clean_text, column_kind, convert_series, fmt_num,
-    parse_number, profile_column,
+    make_naive_datetime, parse_number, profile_column,
 )
 from .ingest import IngestError, safe_sheet_name, sniff_csv
 
@@ -231,6 +231,7 @@ def _process_big_chunk(chunk: pd.DataFrame, plans: list[ColPlan], *, is_last: bo
                 ser = pd.to_datetime(s, errors="coerce", format="mixed", dayfirst=p.dayfirst)
             except Exception:
                 ser = pd.to_datetime(s, errors="coerce", dayfirst=p.dayfirst)
+            ser, _had_tz = make_naive_datetime(ser)   # timezone-aware timestamps -> naive UTC
             if p.kind == "date":
                 ser = ser.dt.normalize()
             res["date_cells"] += int(ser.notna().sum())

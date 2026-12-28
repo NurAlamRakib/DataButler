@@ -142,6 +142,44 @@ def test_clean_keeps_identifiers_as_text_and_fills_missing(tmp_path):
     assert len(dropped) == 3 and "Dropped 1" in ch[0]
 
 
+def test_timezone_aware_timestamps_in_csv(tmp_path):
+    """ISO timestamps with +00:00 / Z / other offsets must not crash cleaning (Excel has no timezones)."""
+    p = tmp_path / "with_tz.csv"
+    p.write_text(
+        "When,Region,Amount\n"
+        "2026-12-06 13:12:40+00:00,North,10\n"
+        "2026-12-07 08:00:00+00:00,South,20\n"
+        "2026-12-08 09:30:00+05:00,North,30\n"
+        "2026-12-09T10:00:00Z,North,40\n"
+        "not a date,South,50\n"
+        "2027-01-10 11:00:00,South,60\n",
+        encoding="utf-8",
+    )
+    s = DataSession(p, output_dir=tmp_path, relative_base=tmp_path)
+    assert str(s.df["When"].dtype) == "datetime64[ns]"          # naive, Excel-friendly
+    assert s.df["When"].iloc[0] == pd.Timestamp("2026-12-06 13:12:40")
+    assert s.df["When"].iloc[2] == pd.Timestamp("2026-12-08 04:30:00")   # +05:00 converted to UTC
+    assert s.df["When"].iloc[3] == pd.Timestamp("2026-12-09 10:00:00")
+    assert pd.isna(s.df["When"].iloc[4]) and s.df["When"].iloc[5] == pd.Timestamp("2027-01-10 11:00:00")
+    assert any("timezone" in c.lower() for c in s.active.report.changes)
+    assert "timezone" in s.active.report.headline().lower() or any("timezone" in p.fixes[0].lower() for p in s.active.report.columns if p.fixes)
+
+    r = s.execute("chart total Amount by Region")[0]
+    assert r.kind == "chart" and len(r.df) == 2
+    r = s.execute("growth of Amount by month")[0]
+    assert r.kind == "table" and r.df["Month"].tolist() == ["2026-12", "2027-01", "(blank)"]
+    assert r.df["Total Amount"].iloc[:2].tolist() == [100.0, 60.0]          # the unreadable date lands in "(blank)"
+    assert r.df["Growth (%)"].iloc[1] == pytest.approx(-40.0)
+    out = tmp_path / "tz_report.xlsx"
+    s.save_report(out)
+    from openpyxl import load_workbook
+
+    wb = load_workbook(out, data_only=True)
+    ws = wb["Cleaned Data"]
+    assert ws.max_row == 7                                 # header + 6 rows, no crash from tz-aware values
+    assert wb.sheetnames[0] == "Summary"
+
+
 def test_csv_with_preamble_and_quotes(tmp_path):
     p = tmp_path / "orders.csv"
     p.write_text(
@@ -1371,3 +1409,13 @@ def test_streamlit_ui_smoke(monkeypatch):
     at.chat_input[0].set_value("summary").run()
     assert not at.exception
     assert len(at.get("download_button")) == 1
+
+    # a failed upload must not leave the previous file's dashboard on screen
+    at2 = AppTest.from_file(str(ROOT / "databutler" / "ui.py"), default_timeout=120)
+    at2.run()
+    at2.session_state["load_error"] = "Could not read 'broken.csv': boom"
+    at2.run()
+    assert not at2.exception
+    assert at2.session_state["session"] is None
+    assert any("Could not read 'broken.csv'" in e.value for e in at2.error)
+    assert len(at2.metric) == 0                             # no stale demo metrics

@@ -224,13 +224,53 @@ def _detect_dayfirst(date_strings: list[str]) -> bool:
     return True  # default: day-first (BD / UK style)
 
 
-def _parse_date_strings(values: pd.Series) -> tuple[pd.Series, bool]:
-    """Parse a string series to datetime; returns (parsed, dayfirst_used)."""
-    dayfirst = _detect_dayfirst([v for v in values.tolist() if isinstance(v, str)])
+def make_naive_datetime(parsed: pd.Series) -> tuple[pd.Series, bool]:
+    """Normalise parsed datetimes to tz-naive ``datetime64[ns]`` (UTC when timezone info exists).
+
+    Excel cannot store timezones, so timestamps like ``2026-12-06 13:12:40+00:00`` are
+    converted to UTC and written as plain datetimes. Returns (series, had_timezone).
+    """
+    had_tz = False
+    if isinstance(parsed.dtype, pd.DatetimeTZDtype):
+        had_tz = True
+        parsed = parsed.dt.tz_convert("UTC").dt.tz_localize(None)
+    elif parsed.dtype == object:
+        nn = parsed.dropna()
+        has_tz = False
+        if len(nn):
+            has_tz = bool(nn.map(lambda v: isinstance(v, (pd.Timestamp, datetime)) and v.tzinfo is not None).any())
+        if has_tz:
+            had_tz = True
+            parsed = pd.to_datetime(parsed, errors="coerce", utc=True)
+            parsed = parsed.dt.tz_convert("UTC").dt.tz_localize(None)
+        else:
+            parsed = pd.to_datetime(parsed, errors="coerce")
     try:
-        parsed = pd.to_datetime(values, errors="coerce", dayfirst=dayfirst, format="mixed")
+        parsed = parsed.astype("datetime64[ns]")
+    except Exception:
+        parsed = pd.to_datetime(parsed, errors="coerce")
+        if isinstance(parsed.dtype, pd.DatetimeTZDtype):
+            parsed = parsed.dt.tz_convert("UTC").dt.tz_localize(None)
+    return parsed, had_tz
+
+
+_TZ_SUFFIX = re.compile(r"(?:Z|[+-]\d{2}:?\d{2})$")
+
+
+def _parse_date_strings(values: pd.Series) -> tuple[pd.Series, bool]:
+    """Parse a string series to tz-naive datetime; returns (parsed, dayfirst_used)."""
+    raw = [v for v in values.tolist() if isinstance(v, str)]
+    dayfirst = _detect_dayfirst(raw)
+    has_tz = any(_TZ_SUFFIX.search(v.strip()) for v in raw)
+    try:
+        if has_tz:
+            # utc=True makes mixed offsets (+00:00, +05:00, Z, naive) parse cleanly in one step
+            parsed = pd.to_datetime(values, errors="coerce", dayfirst=dayfirst, format="mixed", utc=True)
+        else:
+            parsed = pd.to_datetime(values, errors="coerce", dayfirst=dayfirst, format="mixed")
     except Exception:
         parsed = pd.to_datetime(values, errors="coerce", dayfirst=dayfirst)
+    parsed, _had_tz = make_naive_datetime(parsed)
     return parsed, dayfirst
 
 
@@ -453,6 +493,9 @@ def convert_series(s: pd.Series, name: str) -> tuple[pd.Series, str, list[str], 
 
     if frac_datetime == 1.0:
         out = pd.to_datetime(s, errors="coerce")
+        out, had_tz = make_naive_datetime(out)
+        if had_tz:
+            fixes.append("Converted timezone-aware timestamps to UTC and removed the timezone (Excel has no timezones)")
         vals = out.dropna()
         is_date_only = bool(len(vals) == 0 or (vals == vals.dt.normalize()).all())
         out = out.dt.normalize() if is_date_only else out
@@ -516,11 +559,13 @@ def convert_series(s: pd.Series, name: str) -> tuple[pd.Series, str, list[str], 
 
         strs = non_null.map(_as_date_text)
         hint_ratio = strs.map(lambda v: bool(v and _YEAR4.search(v) and _DATE_HINT.search(v))).mean()
-        if hint_ratio >= 0.9:
+        if hint_ratio >= 0.8:
+            raw_strs = strs.dropna().astype(str)
+            has_tz_hint = bool(raw_strs.str.contains(r"(?:Z|[+-]\d{2}:?\d{2})$", regex=True).any())
             parsed_dt, dayfirst = _parse_date_strings(strs)
             total = len(parsed_dt)
             good_dt = int(parsed_dt.notna().sum())
-            if good_dt >= 1 and good_dt / total >= 0.9:
+            if good_dt >= 1 and good_dt / total >= 0.8:
                 out = pd.Series(pd.NaT, index=s.index, dtype="datetime64[ns]")
                 out.loc[parsed_dt.index] = parsed_dt
                 vals = out.dropna()
@@ -528,6 +573,8 @@ def convert_series(s: pd.Series, name: str) -> tuple[pd.Series, str, list[str], 
                 out = out.dt.normalize() if is_date_only else out
                 delta["date_cells"] = good_dt
                 delta["date_cols"] = 1
+                if has_tz_hint:
+                    fixes.append("Converted timezone-aware timestamps to UTC and removed the timezone (Excel has no timezones)")
                 if total - good_dt:
                     delta["bad_dropped"] = total - good_dt
                     fixes.append(f"Standardised {good_dt} date value(s) to one consistent format; {total - good_dt} unreadable value(s) left blank")

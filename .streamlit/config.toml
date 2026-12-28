@@ -9,5 +9,5 @@ base = "light"
 gatherUsageStats = false
 
 [server]
-headless = true
+# Opened locally, Streamlit opens the browser automatically. On Streamlit Cloud it runs headless anyway.
 maxUploadSize = 500

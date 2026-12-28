@@ -391,6 +391,15 @@ def cmd_ui(args) -> int:
     except Exception:
         print("The web UI needs Streamlit. Install it with:  pip install streamlit", file=sys.stderr)
         return 1
+    # Streamlit asks for an email address on its very first run unless a credentials file exists.
+    # Create an empty one so the app starts straight away (no email is sent).
+    try:
+        cred = Path.home() / ".streamlit" / "credentials.toml"
+        if not cred.exists():
+            cred.parent.mkdir(parents=True, exist_ok=True)
+            cred.write_text('[general]\nemail = ""\n', encoding="utf-8")
+    except Exception:
+        pass
     import subprocess
     cmd = [sys.executable, "-m", "streamlit", "run", str(ui_path), "--server.port", str(args.port), "--browser.gatherUsageStats", "false"]
     print("Starting the DataButler web app ... (Ctrl+C to stop)")

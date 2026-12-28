@@ -18,9 +18,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-ui = ["streamlit>=1.30"]
+ui = ["streamlit>=1.30", "matplotlib>=3.7"]
 big = ["pyarrow>=14.0"]
 excel-legacy = ["xlrd>=2.0"]
+dev = ["pytest>=8.0"]
 
 [project.scripts]
 databutler = "databutler.cli:main"

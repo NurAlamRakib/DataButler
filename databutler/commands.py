@@ -89,6 +89,9 @@ HELP_SECTIONS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
         ("top 10 rows by sales", "preview the biggest rows"),
         ("how many rows", "row count"),
         ("how many columns", "column count (also: 'column count', 'how many columns are there')"),
+        ("sum of all columns", "totals of every numeric column + grand total (typos like 'sum of all colum' work)"),
+        ("sum of all rows", "grand total of all numbers (also: 'sum of raw', 'total of everything')"),
+        ("sum of best sell", "best seller: top product / category by total (also: 'best selling product')"),
     )),
     ("📈", "CHARTS (saved into the Excel report)", (
         ("chart total sales by region", ""),
@@ -205,9 +208,56 @@ _POLITE = re.compile(
     r"help\s+me(?:\s+to)?\b[\s,]*|"
     r"i(?:'d| would)\s+like\s+to\b[\s,]*|"
     r"i\s+(?:want|need)\s+to\b[\s,]*|"
+    r"(?:do|perform|run)\s+(?:the\s+)?[\s,]*|"
     r"let(?:'s| us)\b[\s,]*)",
     re.I,
 )
+
+# Common misspellings people type (only applied outside quoted text and never to a real column name).
+_COMMON_TYPOS: dict[str, str] = {
+    "colum": "column", "coulm": "column", "coloum": "column", "coloumn": "column", "cloumn": "column",
+    "colunm": "column", "colomn": "column", "colm": "column", "colmun": "column", "coulmn": "column",
+    "culm": "column", "colume": "column", "columne": "column",
+    "summ": "sum", "sume": "sum", "averge": "average", "avrage": "average", "avarage": "average",
+    "avergae": "average", "avearge": "average", "averagee": "average", "totl": "total", "totall": "total",
+    "medain": "median", "meadian": "median", "maximun": "maximum", "minimun": "minimum",
+    "highst": "highest", "higest": "highest", "highset": "highest", "lowst": "lowest", "lowset": "lowest",
+    "bigest": "biggest", "smalest": "smallest", "bestt": "best",
+    "arange": "arrange", "arrnge": "arrange", "arrnage": "arrange", "arrang": "arrange",
+    "fitler": "filter", "filtr": "filter", "chrat": "chart", "cahrt": "chart", "shwo": "show",
+    "remvoe": "remove", "delet": "delete", "forcast": "forecast", "gropu": "group", "gorup": "group",
+    "helo": "help", "hellp": "help", "hlep": "help", "sumary": "summary", "summry": "summary",
+    "amout": "amount", "amunt": "amount", "reigon": "region", "regon": "region", "custmer": "customer",
+    "prodcut": "product", "procut": "product", "quanity": "quantity", "quantiy": "quantity",
+    "totl": "total", "tota": "total", "revenuee": "revenue", "saels": "sales", "slaes": "sales",
+    "sels": "sales", "avrage": "average",
+}
+_TYPO_TOKEN = re.compile(r"[A-Za-z]+")
+
+
+def _fix_common_typos(text: str, df: pd.DataFrame) -> str:
+    """Fix common misspellings in command words, outside quotes and never touching real column names."""
+    real_cols = {str(c).casefold() for c in df.columns}
+
+    def fix_segment(seg: str) -> str:
+        def repl(m: re.Match) -> str:
+            w = m.group(0)
+            low = w.casefold()
+            if low in real_cols:
+                return w
+            fixed = _COMMON_TYPOS.get(low)
+            if fixed is None and low.endswith("s") and low[:-1] in _COMMON_TYPOS:
+                base = _COMMON_TYPOS[low[:-1]]
+                fixed = base if base.endswith("s") else base + "s"
+            # never change the casing of an already-valid word (e.g. a column called "Sales")
+            if fixed is None or fixed.casefold() == low.casefold():
+                return w
+            return fixed
+
+        return _TYPO_TOKEN.sub(repl, seg)
+
+    parts = re.split(r"(\"[^\"]*\"|'[^']*')", text)
+    return "".join(part if i % 2 else fix_segment(part) for i, part in enumerate(parts))
 
 
 def _strip_polite(t: str) -> str:
@@ -1009,6 +1059,172 @@ def _parse_chart_prefix(t: str) -> tuple[str | None, str] | None:
     return None
 
 
+_ALL_AGG_WORD = (
+    r"sum|sums|total|totals|average|averages|mean|means|avg|median|medians|maximum|maximums|max|highest|"
+    r"largest|biggest|minimum|minimums|min|lowest|smallest|std(?:\.? ?dev(?:iation)?)?|count|counts|number\s+of"
+)
+_RE_ALL_TARGET = re.compile(
+    r"^(?:(?:what(?:'s|s| is| are)\s+)?(?:the\s+)?)?(?P<agg>" + _ALL_AGG_WORD + r")\s+(?:of\s+)?"
+    r"(?:(?P<scope>all|every|each|the)\s+)?(?:(?:numeric(?:al)?|number)\s+)?"
+    r"(?P<what>columns?|cols?|fields?|variables?|rows?|records?|entries?|numbers?|values?|data|everything|raws?)(?:\s+data)?"
+    r"(?:\s+(?:in|of|from)\s+(?:the\s+|my\s+|this\s+)?(?:data|table|file|sheet|dataset))?$",
+    re.I,
+)
+_RE_ALL_TARGET2 = re.compile(
+    r"^(?:(?:what(?:'s| is| are)\s+)?(?:the\s+)?)?(?P<what>column|row)\s+"
+    r"(?P<agg>sums?|totals?|averages?|means?|medians?|maximums?|max|minimums?|min|counts?|std(?:\.? ?dev(?:iation)?)?)"
+    r"(?:\s+(?:of|for)\s+(?:(?:all|every|each|the)\s+)?(?:numeric(?:al)?\s+)?(?:columns?|rows?|data))?$",
+    re.I,
+)
+
+
+def _normalize_all_agg(word: str) -> str:
+    w = re.sub(r"\s+", " ", word.strip().casefold())
+    if w in {"sum", "sums", "total", "totals"}:
+        return "sum"
+    if w in {"average", "averages", "mean", "means", "avg"}:
+        return "mean"
+    if w in {"median", "medians"}:
+        return "median"
+    if w in {"maximum", "maximums", "max", "highest", "largest", "biggest"}:
+        return "max"
+    if w in {"minimum", "minimums", "min", "lowest", "smallest"}:
+        return "min"
+    if w.startswith("std"):
+        return "std"
+    if w.startswith("count") or w.startswith("number"):
+        return "count"
+    return _agg_from_word(w)
+
+
+def _parse_all_agg_step(t: str, df: pd.DataFrame, raw: str) -> Step | None:
+    """'sum of all columns', 'sum of all rows' / 'sum of raw', 'total of everything', 'column totals'."""
+    m = _RE_ALL_TARGET.match(t) or _RE_ALL_TARGET2.match(t)
+    if not m:
+        return None
+    what = m.group("what").casefold()
+    agg = _normalize_all_agg(m.group("agg"))
+    mode = "columns" if what.startswith(("column", "col", "field", "variable")) else "rows"
+    return Step("all_columns_agg" if mode == "columns" else "all_rows_agg", {"agg": agg}, raw=raw)
+
+
+_SELL_WORD = re.compile(r"\bsell(?:s|ing|er|ers)?\b", re.I)
+_SELL_SUPER = re.compile(r"\b(best|top|highest|most|worst|least|lowest)\b", re.I)
+_SELL_GROUP_PRIORITY = (
+    "product", "item", "sku", "goods", "model", "plan", "title", "brand", "category", "segment", "type", "name",
+)
+_SELL_MEASURE_PRIORITY = (
+    "total", "amount", "sales", "revenue", "profit", "income", "turnover", "value", "gmv", "price",
+    "units", "qty", "quantity", "score",
+)
+
+
+def _mention_tokens(name: str) -> list[str]:
+    return [t for t in re.findall(r"[a-z0-9]+", str(name).casefold()) if len(t) >= 3]
+
+
+def _mentions_column(name: str, low: str) -> bool:
+    nm = str(name).casefold()
+    if len(nm) >= 3 and re.search(rf"(?<!\w){re.escape(nm)}(?!\w)", low):
+        return True
+    toks = _mention_tokens(name)
+    if not toks:
+        return False
+    return all(re.search(rf"(?<!\w){re.escape(t)}s?(?!\w)", low) for t in toks)
+
+
+def _infer_group_column(df: pd.DataFrame) -> str | None:
+    cols = [str(c) for c in df.columns]
+    if not cols:
+        return None
+    text_cols = [c for c in cols if column_kind(df[c]) in ("text", "boolean")]
+    for key in _SELL_GROUP_PRIORITY:
+        for c in text_cols:
+            if key in c.casefold():
+                return c
+    ranked: list[tuple[int, str]] = []
+    for c in text_cols:
+        try:
+            nun = int(df[c].nunique(dropna=True))
+        except Exception:
+            continue
+        if 2 <= nun <= 100:
+            ranked.append((nun, c))
+    if ranked:
+        ranked.sort()
+        return ranked[0][1]
+    if text_cols:
+        return text_cols[0]
+    non_date = [c for c in cols if column_kind(df[c]) not in ("date", "datetime")]
+    return non_date[0] if non_date else None
+
+
+def _infer_measure_column(df: pd.DataFrame) -> str | None:
+    nums = [str(c) for c in df.columns if column_kind(df[c]) == "number"]
+    if not nums:
+        return None
+    for key in _SELL_MEASURE_PRIORITY:
+        for c in nums:
+            if key in c.casefold():
+                return c
+    best: tuple[float, str] | None = None
+    for c in nums:
+        try:
+            mag = float(pd.to_numeric(df[c], errors="coerce").abs().sum(skipna=True))
+        except Exception:
+            mag = 0.0
+        if best is None or mag > best[0]:
+            best = (mag, c)
+    return best[1] if best else nums[0]
+
+
+def _parse_best_seller_step(t: str, df: pd.DataFrame, raw: str) -> Step | None:
+    """'sum of best sell', 'best selling product', 'which customer buys/sells the most' -> top 1 group by total."""
+    low = t.casefold()
+    if not (_SELL_WORD.search(low) and _SELL_SUPER.search(low)):
+        return None
+    if df is None or len(df.columns) == 0:
+        return None
+    # if the whole measure phrase is literally a column name (e.g. 'sum of best seller'), let normal parsing do it
+    mcol = re.match(r"^(?:sum|total|average|mean|count|max|min)\s+(?:of\s+)?(.+)$", t, re.I)
+    if mcol:
+        try:
+            resolve_column(df, mcol.group(1))
+            return None
+        except AnalysisError:
+            pass
+
+    text_cols = [str(c) for c in df.columns if column_kind(df[c]) in ("text", "boolean")]
+    mentioned_groups = [c for c in text_cols if _mentions_column(c, low)]
+    mentioned_groups.sort(key=lambda c: len(c), reverse=True)
+    group = mentioned_groups[0] if mentioned_groups else _infer_group_column(df)
+    if group is None:
+        return None
+
+    measure: str | None = None
+    by_match = re.search(r"\bby\s+(?:the\s+)?(.+?)(?:\s+(?:as|in|for|of)\b.*)?$", t, re.I)
+    if by_match:
+        try:
+            cand = resolve_column(df, by_match.group(1).strip())
+            if column_kind(df[cand]) == "number" and cand != group:
+                measure = cand
+        except AnalysisError:
+            measure = None
+    if measure is None:
+        measure = _infer_measure_column(df)
+
+    worst = bool(re.search(r"\b(worst|least|lowest)\b", low))
+    sort_dir = "asc" if worst else "desc"
+    top_label = "bottom" if worst else "top"
+    gname, gseries, g_temporal = parse_group_term(df, group)
+    args: dict[str, Any] = {
+        "values": [measure] if measure else [], "agg": "sum" if measure else "count",
+        "groups": [(gname, gseries, g_temporal)], "filter": None, "limit": 1,
+        "sort_dir": sort_dir, "top_label": top_label,
+    }
+    return Step("aggregate", args, raw=raw)
+
+
 def _math_operand(df: pd.DataFrame, text: str) -> tuple[str, Any]:
     """Resolve one side of a plain-English math command to ('col', column) or ('num', value)."""
     s = text.strip().strip('"').strip("'")
@@ -1124,6 +1340,7 @@ def parse_command(text: str, df: pd.DataFrame) -> Step:
     if alias is not None and alias.casefold() != t.casefold():
         t = alias
         raw = alias
+    t = _fix_common_typos(t, df)
     low = t.casefold()
     rewritten = _rewrite_chart_request(t)
     if rewritten != t:
@@ -1362,6 +1579,12 @@ def _parse_core(t: str, df: pd.DataFrame, raw: str) -> Step:
         return Step("filter", {"condition": cond}, raw=raw)
 
     # ---------------- aggregation / questions ---------------------------------
+    all_step = _parse_all_agg_step(t, df, raw)
+    if all_step is not None:
+        return all_step
+    best_step = _parse_best_seller_step(t, df, raw)
+    if best_step is not None:
+        return best_step
     if _RE_COUNT_ROWS.match(t):
         return Step("aggregate", {"values": [], "agg": "count", "groups": [], "filter": None, "limit": None, "sort_dir": None, "top_label": None}, raw=raw)
 
@@ -1747,6 +1970,10 @@ class DataSession:
             return self._exec_near_dups(step)
         if action == "pivot":
             return self._exec_pivot(step)
+        if action == "all_columns_agg":
+            return self._exec_all_columns_agg(step)
+        if action == "all_rows_agg":
+            return self._exec_all_rows_agg(step)
         if action == "summary":
             table, insights = describe_dataframe(self.df)
             msg = "\n".join(insights) if insights else "No columns to summarise."
@@ -1868,6 +2095,84 @@ class DataSession:
             chart_hint = {"type": "multi_group", "groups": list(gnames), "temporal": temporal}
         return CommandResult(title=title, kind="chart" if chart else "table", df=table, chart=chart, message=msg,
                              chart_hint=chart_hint)
+
+    def _exec_all_columns_agg(self, step: Step) -> CommandResult:
+        """Sum / average / ... of every column (numeric columns; count also covers text columns)."""
+        agg = step.args.get("agg", "sum")
+        label = AGG_LABEL.get(agg, agg.title())
+        if agg == "count":
+            cols = [str(c) for c in self.df.columns]
+        else:
+            cols = [str(c) for c in self.df.columns if column_kind(self.df[c]) == "number"]
+        if not cols:
+            return CommandResult(title=f"All columns: {label}", kind="text",
+                                 message="This table has no numeric columns to calculate.")
+        vals: list[Any] = []
+        for c in cols:
+            if agg == "count":
+                vals.append(int(self.df[c].notna().sum()))
+                continue
+            s = pd.to_numeric(self.df[c], errors="coerce")
+            if agg == "sum":
+                vals.append(float(s.sum(skipna=True)))
+            elif agg == "mean":
+                vals.append(float(s.mean()))
+            elif agg == "median":
+                vals.append(float(s.median()))
+            elif agg == "max":
+                vals.append(float(s.max()))
+            elif agg == "min":
+                vals.append(float(s.min()))
+            elif agg == "std":
+                vals.append(float(s.std()))
+            else:
+                vals.append(None)
+        table = pd.DataFrame({"Column": cols, label: vals})
+        title = f"Each column: {label}"
+        if agg == "sum":
+            grand = float(np.nansum(pd.to_numeric(table[label], errors="coerce").to_numpy(dtype=float)))
+            msg = f"Total of each numeric column ({len(cols)} columns). Grand total of all numeric values: {fmt_num(grand)}."
+        else:
+            msg = f"{label} of each {'column' if agg == 'count' else 'numeric column'} ({len(cols)} columns), across {len(self.df):,} rows."
+        return CommandResult(title=title, kind="table", df=table, message=msg)
+
+    def _exec_all_rows_agg(self, step: Step) -> CommandResult:
+        """One overall number across all numeric values in all rows (grand total, overall average ...)."""
+        agg = step.args.get("agg", "sum")
+        if agg == "count":
+            n = len(self.df)
+            return CommandResult(title="Row count", kind="scalar", value=float(n), message=f"Row count: {n:,}",
+                                 df=pd.DataFrame({"Metric": ["Row count"], "Value": [n]}))
+        nums = [str(c) for c in self.df.columns if column_kind(self.df[c]) == "number"]
+        if not nums:
+            return CommandResult(title="All rows", kind="text", message="This table has no numeric columns to calculate.")
+        arr = self.df[nums].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
+        flat = pd.Series(arr.ravel()).dropna()
+        if flat.empty:
+            return CommandResult(title="All rows", kind="text", message="There are no numeric values to calculate.")
+        if agg == "sum":
+            val, title = float(flat.sum()), "Grand Total"
+            msg = f"Total of all numeric values ({len(nums)} numeric columns, {len(self.df):,} rows)."
+        elif agg == "mean":
+            val, title = float(flat.mean()), "Overall Average"
+            msg = f"Average of all numeric values ({len(nums)} numeric columns, {len(self.df):,} rows)."
+        elif agg == "median":
+            val, title = float(flat.median()), "Overall Median"
+            msg = f"Median of all numeric values ({len(nums)} numeric columns, {len(self.df):,} rows)."
+        elif agg == "max":
+            val, title = float(flat.max()), "Overall Max"
+            msg = f"Highest numeric value in the table."
+        elif agg == "min":
+            val, title = float(flat.min()), "Overall Min"
+            msg = f"Lowest numeric value in the table."
+        elif agg == "std":
+            val, title = float(flat.std()), "Overall Std Dev"
+            msg = f"Standard deviation of all numeric values ({len(nums)} numeric columns, {len(self.df):,} rows)."
+        else:
+            val, title = None, agg.title()
+            msg = "Nothing to calculate."
+        return CommandResult(title=title, kind="scalar", value=val, message=msg,
+                             df=pd.DataFrame({"Metric": [title], "Value": [val]}))
 
     def _exec_scalar(self, step: Step) -> CommandResult:
         a = step.args
@@ -3329,6 +3634,48 @@ class DataSession:
                 table, chart = self._with_chart(table, title, step.chart, group_name=str(table.columns[0]))
                 msg += "; chart shows every pivot column as its own series"
             return CommandResult(title=title, kind="chart" if chart else "table", df=table, chart=chart, message=msg)
+
+        if action == "all_columns_agg":
+            agg = step.args.get("agg", "sum")
+            label = AGG_LABEL.get(agg, agg.title())
+            table = eng.all_columns_agg(agg)
+            if table.empty:
+                return CommandResult(title=f"All columns: {label}", kind="text",
+                                     message="This table has no numeric columns to calculate.")
+            table = table.rename(columns={"Value": label})
+            if agg == "sum":
+                grand = float(np.nansum(pd.to_numeric(table[label], errors="coerce").to_numpy(dtype=float)))
+                msg = f"Total of each numeric column ({len(table)} columns). Grand total of all numeric values: {fmt_num(grand)}."
+            else:
+                msg = f"{label} of each {'column' if agg == 'count' else 'numeric column'} ({len(table)} columns), across {eng.count():,} rows."
+            return CommandResult(title=f"Each column: {label}", kind="table", df=table, message=msg)
+
+        if action == "all_rows_agg":
+            agg = step.args.get("agg", "sum")
+            if agg == "count":
+                n = eng.count()
+                return CommandResult(title="Row count", kind="scalar", value=float(n), message=f"Row count: {n:,}",
+                                     df=pd.DataFrame({"Metric": ["Row count"], "Value": [n]}))
+            val = eng.all_rows_agg(agg)
+            if val is None:
+                return CommandResult(title="All rows", kind="text", message="This table has no numeric columns to calculate.")
+            nums = [str(c) for c in eng.schema.columns if column_kind(eng.schema[c]) == "number"]
+            title = {"sum": "Grand Total", "mean": "Overall Average", "median": "Overall Median",
+                     "max": "Overall Max", "min": "Overall Min", "std": "Overall Std Dev"}.get(agg, agg.title())
+            if agg == "sum":
+                msg = f"Total of all numeric values ({len(nums)} numeric columns, {eng.count():,} rows)."
+            elif agg == "mean":
+                msg = f"Average of all numeric values ({len(nums)} numeric columns, {eng.count():,} rows)."
+            elif agg == "median":
+                msg = f"Median of all numeric values ({len(nums)} numeric columns, {eng.count():,} rows)."
+            elif agg == "max":
+                msg = f"Highest numeric value in the table."
+            elif agg == "min":
+                msg = f"Lowest numeric value in the table."
+            else:
+                msg = f"Standard deviation of all numeric values ({len(nums)} numeric columns, {eng.count():,} rows)."
+            return CommandResult(title=title, kind="scalar", value=val, message=msg,
+                                 df=pd.DataFrame({"Metric": [title], "Value": [val]}))
 
         if action == "summary":
             table, insights = eng.summary()

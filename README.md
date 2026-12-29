@@ -121,6 +121,9 @@ Type commands the way you would ask a colleague. Case, punctuation, "please", "s
 | `total amount by region and product` | Multi-column grouping |
 | `how many rows` | Row count (small typos like `how many recods` are understood too) |
 | `how many columns` | Column count (`column count`, `number of columns`, `how many columns are there`, typos like `how many culm have?` all work) |
+| `sum of all columns` | Table with the total of every numeric column + the grand total. Typos like `sum of all colum` / `coulm` and `total of each column` / `column totals` work too |
+| `sum of all rows` / `sum of raw` | One overall grand total of all numbers in the table (`total of everything`, `sum of all numbers` work too) |
+| `sum of best sell` / `best selling product` / `which product sells best` | Best seller: top product / category by total (auto-detects product-like group and main amount column; add `by units` to rank by another column) |
 | `pivot total amount by region and product` | Cross-tab (`chart pivot ...` or `chart it` turns it into a native multi-series chart) |
 
 ### Time intelligence & statistics (one command each)
@@ -419,7 +422,8 @@ Exit code is `0` on success and `1` on error; errors are short plain-English mes
 - Cleaning card with metrics and an expander showing the column profile, fixes and insights.
 - Suggestion buttons built from your actual columns (summary, totals, chart, growth, top 5, ...).
 - **Point & click panel covering every feature** in dropdowns: Look, Calculate & compare, Charts, Sort & top, Filter & missing, Time & growth, **Math column (Excel-like add/subtract/multiply/divide)**, Clean & fix, Columns & text, Join another file. No typing needed; the generated command is shown before it runs.
-- Chat box: tables, numbers, charts, summaries, joins, math columns and natural requests (`arrange it by date`, `multiply Units by Price as Revenue`, `make a chart of ...`); errors are shown inline.
+- Chat box: tables, numbers, charts, summaries, joins, math columns and natural requests (`arrange it by date`, `sum of all colum`, `sum of raw`, `sum of best sell`, `multiply Units by Price as Revenue`, `make a chart of ...`).
+- **No dead-end errors**: if a message still cannot be matched, you get a friendly reply with a quick data summary and the best commands for your file (not a red error), and the **Point & click** panel stays available (collapsed) during the chat so you can build any command with dropdowns.
 - Sidebar: sheet selector for multi-sheet workbooks, names of the other files available to join, **Download Excel report**, and an **AI assist (optional LLM)** panel with a toggle (plus the full command cheat sheet).
 - Multi-series charts (pivot / multi-column group-bys) render grouped bars or multi-line charts; fuzzy suggestions appear as tables you can copy into `merge fuzzy values`.
 - Phone-friendly layout (columns wrap on narrow screens); deploy it online for phone use with the steps above.
@@ -461,7 +465,7 @@ streamlit_app.py             entry point for Streamlit Community Cloud (phone/on
 .streamlit/config.toml       Streamlit theme & upload-limit config
 .github/workflows/           tests.yml (CI on every push) + build-exe.yml (Windows exe on tags)
 tests/
-  test_databutler.py         62 tests: cleaning, parsing, commands, joins, computed columns,
+  test_databutler.py         64 tests: cleaning, parsing, commands, joins, computed columns,
                              growth/forecast/correlation, fuzzy/near-duplicates, multi-series
                              charts, LLM front-end (mocked + local HTTP), folder watcher, big
                              mode, report workbook, UI smoke test + point & click, pasted help
@@ -469,7 +473,9 @@ tests/
                              date-part filters (pandas vs big mode), typo-tolerant counts,
                              natural sort phrases ('arrange it by date', 'newest first'),
                              every guided-builder command, Excel-style math columns
-                             (pandas + big mode), greetings and natural chart requests
+                             (pandas + big mode), greetings and natural chart requests,
+                             sum of all columns/rows (typos like 'sum of all colum'), best
+                             seller, and the friendly no-dead-end UI fallback
 ```
 
 Run the tests:

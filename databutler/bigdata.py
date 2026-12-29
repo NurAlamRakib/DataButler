@@ -831,6 +831,50 @@ class BigEngine:
             df[nm] = df[nm].map(lambda v: "(blank)" if (v is None or (isinstance(v, float) and np.isnan(v))) else v)
         return df, filter_desc
 
+    def all_columns_agg(self, agg: str) -> pd.DataFrame:
+        """Aggregate every column (numeric columns; count covers all columns) inside DuckDB."""
+        cols = [str(c) for c in self.schema.columns]
+        use = cols if agg == "count" else [c for c in cols if column_kind(self.schema[c]) == "number"]
+        if not use:
+            return pd.DataFrame({"Column": [], "Value": []})
+        fn = {"sum": "SUM", "mean": "AVG", "median": "MEDIAN", "max": "MAX", "min": "MIN",
+              "std": "STDDEV_SAMP", "count": "COUNT"}.get(agg, "SUM")
+        exprs = ", ".join(f"{fn}({qi(c)}) AS c{i}" for i, c in enumerate(use))
+        df = self.query(f"SELECT {exprs} FROM {self._cur()}")
+        vals = df.iloc[0].tolist() if len(df) else [None] * len(use)
+        clean_vals: list[float] = []
+        for v in vals:
+            try:
+                clean_vals.append(np.nan if v is None or pd.isna(v) else float(v))
+            except (TypeError, ValueError):
+                clean_vals.append(np.nan)
+        return pd.DataFrame({"Column": use, "Value": clean_vals})
+
+    def all_rows_agg(self, agg: str) -> float | None:
+        """One overall number across all numeric values in all rows."""
+        if agg == "count":
+            return float(self.count())
+        nums = [str(c) for c in self.schema.columns if column_kind(self.schema[c]) == "number"]
+        if not nums:
+            return None
+        cur = self._cur()
+        if agg == "sum":
+            expr = " + ".join(f"COALESCE(SUM({qi(c)}), 0)" for c in nums)
+            v = self.query(f"SELECT {expr} AS v FROM {cur}").iloc[0, 0]
+            return float(v or 0)
+        if agg == "mean":
+            total_expr = " + ".join(f"COALESCE(SUM({qi(c)}), 0)" for c in nums)
+            cnt_expr = " + ".join(f"COUNT({qi(c)})" for c in nums)
+            row = self.query(f"SELECT ({total_expr}) AS s, ({cnt_expr}) AS n FROM {cur}")
+            s, n = row.iloc[0, 0], row.iloc[0, 1]
+            return float(s) / float(n) if n else None
+        if agg in {"max", "min", "median", "std"}:
+            sub = " UNION ALL ".join(f"SELECT {qi(c)} AS x FROM {cur}" for c in nums)
+            fn = {"max": "MAX", "min": "MIN", "median": "MEDIAN", "std": "STDDEV_SAMP"}[agg]
+            v = self.query(f"SELECT {fn}(x) AS v FROM ({sub}) t").iloc[0, 0]
+            return float(v) if v is not None and not pd.isna(v) else None
+        return None
+
     def preview(self, n: int, which: str = "head") -> tuple[pd.DataFrame, int]:
         cur = self._cur()
         total = self.count()

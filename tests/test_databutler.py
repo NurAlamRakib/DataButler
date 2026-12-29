@@ -1407,7 +1407,10 @@ def test_streamlit_ui_smoke(monkeypatch):
     assert not at.exception
     at.chat_input[0].set_value("this is not a command").run()
     assert not at.exception
-    assert any("Error:" in e.value for e in at.error)
+    # no dead-end red error: a friendly reply with the data summary + suggestions instead
+    assert not any("Error:" in e.value for e in at.error)
+    assert any("quick summary" in m.value for m in at.markdown)
+    assert any("Data summary" in m.value for m in at.markdown)
     at.chat_input[0].set_value("summary").run()
     assert not at.exception
     at.chat_input[0].set_value("how many culm have?").run()
@@ -1710,6 +1713,8 @@ def test_every_guided_builder_command_executes(tmp_path):
         gd.aggregate("median", "Total Amount", ["month"]),
         gd.aggregate("std", "Total Amount", [gd.q("REGION")]),
         gd.aggregate("sum", "Total Amount", [gd.q("REGION")], where='Region = "Dhaka"'),
+        gd.all_columns(), gd.all_columns("mean"), gd.all_rows(), gd.all_rows("max"),
+        gd.best_seller(), gd.best_seller("Product", "Units"), gd.best_seller(None, "Total Amount"),
         gd.pivot("sum", "Total Amount", gd.q("REGION"), gd.q("Product")),
         gd.pivot("mean", "Unit Price (BDT)", gd.q("Product"), "month"),
         gd.correlation("Units", "Total Amount"),
@@ -1845,6 +1850,111 @@ def test_natural_math_commands_create_correct_columns(tmp_path):
     sb.execute("subtract Units from Total as Margin")
     rows = sorted(zip(sb.df["Units"], sb.df["Total"], sb.df["Plus100"], sb.df["Margin"]))
     assert rows == [(2.0, 20.0, 120.0, 18.0), (3.0, 22.5, 122.5, 19.5), (5.0, 100.0, 200.0, 95.0)]
+
+
+def test_sum_of_all_columns_rows_and_best_seller(tmp_path):
+    s = DataSession(SAMPLE_XLSX, output_dir=tmp_path, relative_base=ROOT / "examples")
+    num_cols = [c for c in s.df.columns if pd.api.types.is_numeric_dtype(s.df[c]) and not pd.api.types.is_bool_dtype(s.df[c])]
+    expected_col_sums = {c: float(s.df[c].sum(skipna=True)) for c in num_cols}
+    grand = float(sum(expected_col_sums.values()))
+
+    # every typo / phrasing of "sum of all columns" gives the per-column totals + grand total
+    for text in [
+        "now do the sum of all colum", "do the sum of all coulm", "sum of all columns",
+        "total of each column", "column totals", "sum of all numeric columns", "sum of coulm",
+        "what is the sum of all columns?", "sum of every column",
+    ]:
+        ss = DataSession(SAMPLE_XLSX, output_dir=tmp_path, relative_base=ROOT / "examples")
+        r = ss.execute(text)[0]
+        assert r.kind == "table" and list(r.df.columns) == ["Column", "Total"], text
+        got = dict(zip(r.df["Column"], r.df["Total"]))
+        assert set(got) == set(num_cols), text
+        for c, v in expected_col_sums.items():
+            assert got[c] == pytest.approx(v), (text, c)
+        assert f"{grand:,.1f}" in r.message or f"{grand:,.2f}" in r.message
+
+    # "sum of all rows" / "sum of raw" -> one overall grand total number
+    for text in ["sum of all rows", "sum of raw", "sum of all raw", "total of everything",
+                 "sum of all numbers", "what is the sum of all rows?"]:
+        ss = DataSession(SAMPLE_XLSX, output_dir=tmp_path, relative_base=ROOT / "examples")
+        r = ss.execute(text)[0]
+        assert r.kind == "scalar" and r.title == "Grand Total", text
+        assert r.value == pytest.approx(grand), text
+        assert "numeric" in r.message.lower()
+
+    # other aggregations across all columns / rows work too
+    ss = DataSession(SAMPLE_XLSX, output_dir=tmp_path, relative_base=ROOT / "examples")
+    r = ss.execute("average of all columns")[0]
+    assert r.kind == "table" and list(r.df.columns) == ["Column", "Average"]
+    r = ss.execute("count of all columns")[0]
+    assert r.kind == "table" and len(r.df) == len(ss.df.columns)
+    r = ss.execute("max of all rows")[0]
+    assert r.kind == "scalar" and r.value == pytest.approx(float(ss.df[num_cols].max().max()))
+    r = ss.execute("median of all columns")[0]
+    assert r.kind == "table"
+
+    # "best seller" style questions: 1-row result with the top group and its total
+    expected_top = s.df.groupby("Product")["Total Amount"].sum().idxmax()
+    for text in ["sum of best sell", "best seller", "best selling product", "which product sells best",
+                 "what is the best selling product?", "total of best seller", "sum of best seller"]:
+        ss = DataSession(SAMPLE_XLSX, output_dir=tmp_path, relative_base=ROOT / "examples")
+        r = ss.execute(text)[0]
+        assert r.kind == "table" and len(r.df) == 1, text
+        assert r.df.iloc[0, 0] == expected_top, text
+        assert r.df.iloc[0, 1] == pytest.approx(float(s.df.groupby("Product")["Total Amount"].sum().max()))
+
+    # explicit measure wins: best selling product by units
+    expected_units_top = s.df.groupby("Product")["Units"].sum().idxmax()
+    ss = DataSession(SAMPLE_XLSX, output_dir=tmp_path, relative_base=ROOT / "examples")
+    r = ss.execute("best selling product by units")[0]
+    assert r.df.iloc[0, 0] == expected_units_top
+
+    # the same ideas work on the single-month benchmark-style CSV
+    src = _single_month_export(tmp_path)
+    sb = DataSession(src, output_dir=tmp_path, relative_base=tmp_path)
+    num_b = [c for c in sb.df.columns if pd.api.types.is_numeric_dtype(sb.df[c])]
+    grand_b = float(sb.df[num_b].sum().sum())
+    r = sb.execute("sum of all colum")[0]
+    assert dict(zip(r.df["Column"], r.df["Total"])) == pytest.approx({c: float(sb.df[c].sum()) for c in num_b})
+    r = sb.execute("sum of raw")[0]
+    assert r.kind == "scalar" and r.value == pytest.approx(grand_b)
+    # best category by the inferred measure (must return exactly one real category)
+    r = sb.execute("sum of best sell")[0]
+    assert r.kind == "table" and len(r.df) == 1 and r.df.iloc[0, 0] in set(sb.df["algorithm_category"])
+
+
+def test_sum_all_columns_rows_big_mode_matches_pandas(tmp_path):
+    src = tmp_path / "agg_big.csv"
+    src.write_text(
+        "Product,Region,Units,Amount\n"
+        "Widget A,Dhaka,2,100\n"
+        "Widget B,Sylhet,5,250\n"
+        "Widget A,Sylhet,3,150\n"
+        "Gadget C,Dhaka,4,400\n",
+        encoding="utf-8",
+    )
+    big_out = tmp_path / "big_agg"; big_out.mkdir()
+    p = DataSession(src, output_dir=tmp_path, relative_base=tmp_path)
+    b = DataSession(src, force_big=True, output_dir=big_out, relative_base=tmp_path)
+    for cmd in ["sum of all columns", "average of all columns", "max of all columns", "median of all columns"]:
+        rp, rb = p.execute(cmd)[0], b.execute(cmd)[0]
+        assert rp.kind == rb.kind == "table" and list(rb.df.columns) == list(rp.df.columns)
+        assert rb.df["Column"].tolist() == rp.df["Column"].tolist()
+        assert np.allclose(rb.df.iloc[:, 1].astype(float), rp.df.iloc[:, 1].astype(float), equal_nan=True), cmd
+    for cmd in ["sum of all rows", "sum of raw", "max of all rows", "average of all rows", "median of all rows"]:
+        rp, rb = p.execute(cmd)[0], b.execute(cmd)[0]
+        assert rp.kind == rb.kind == "scalar", cmd
+        assert rb.value == pytest.approx(rp.value), cmd
+    rp, rb = p.execute("sum of best sell")[0], b.execute("sum of best sell")[0]
+    assert rp.kind == rb.kind == "table" and len(rb.df) == 1
+    assert rb.df.iloc[0, 0] == rp.df.iloc[0, 0] == "Gadget C"
+    assert rb.df.iloc[0, 1] == pytest.approx(rp.df.iloc[0, 1]) == pytest.approx(400.0)
+    for cmd in ["count of all columns", "sum of TOTL amount", "summ of Amount by Region"]:
+        rp, rb = p.execute(cmd)[0], b.execute(cmd)[0]
+        if rp.kind == "table":
+            assert rb.kind == "table" and rb.df.shape == rp.df.shape, cmd
+        else:
+            assert rb.kind == rp.kind and rb.value == pytest.approx(rp.value), cmd
 
 
 def test_natural_phrases_greetings_and_chart_requests(tmp_path):

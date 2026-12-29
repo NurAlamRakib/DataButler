@@ -175,6 +175,23 @@ def correlation(a: str, b: str) -> str:
     return f"correlation {q(a)} and {q(b)}"
 
 
+def all_columns(agg: str = "sum") -> str:
+    return f"{AGG_WORD.get(agg, 'sum')} of all columns"
+
+
+def all_rows(agg: str = "sum") -> str:
+    return f"{AGG_WORD.get(agg, 'sum')} of all rows"
+
+
+def best_seller(group: str | None = None, measure: str | None = None) -> str:
+    cmd = "best selling"
+    if group:
+        cmd += f" {q(group)}"
+    if measure:
+        cmd += f" by {q(measure)}"
+    return cmd
+
+
 # ---------------------------------------------------------------------------
 # Charts
 # ---------------------------------------------------------------------------

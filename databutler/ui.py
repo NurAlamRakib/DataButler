@@ -20,7 +20,7 @@ import streamlit as st  # noqa: E402
 
 from databutler import guide as gd  # noqa: E402
 from databutler.clean import fmt_num  # noqa: E402
-from databutler.commands import HELP_SECTIONS, CommandError, DataSession, describe_dataframe  # noqa: E402
+from databutler.commands import HELP_SECTIONS, CommandError, CommandResult, DataSession, describe_dataframe  # noqa: E402
 from databutler.ingest import IngestError  # noqa: E402
 from databutler.llm import LLMConfig, LLMError, execute_with_ai  # noqa: E402
 from databutler.suggest import suggestions as _suggest_commands  # noqa: E402
@@ -87,6 +87,24 @@ def _load_session(path: Path, *, ident: str, display_name: str, sheet: str | Non
     st.session_state.serial = int(st.session_state.get("serial", 0)) + 1
 
 
+def _not_understood_messages(text: str, session: DataSession) -> list[dict]:
+    """A friendly, useful reply when a message cannot be matched exactly: summary + suggestions."""
+    try:
+        sugs = _suggest_commands(session.df)
+    except Exception:
+        sugs = []
+    note = ("🤔 I couldn't match that exact wording, so here is a quick summary of your data instead.\n\n"
+            "**Try one of these** (click **🧭 Point & click** below to build any command with dropdowns):\n"
+            + "\n".join(f"- `{s}`" for s in sugs))
+    msgs: list[dict] = [{"role": "assistant", "result": CommandResult(title="Let me help", kind="text", message=note)}]
+    try:
+        res = session.execute("summary", record=False)
+        msgs.extend({"role": "assistant", "result": r} for r in res)
+    except Exception:
+        pass
+    return msgs
+
+
 def _handle_command(text: str) -> None:
     text = (text or "").strip()
     if not text:
@@ -100,17 +118,20 @@ def _handle_command(text: str) -> None:
         cfg = LLMConfig.from_env()
         ai_on = bool(st.session_state.get("ai_enabled")) and cfg.configured
         if not ai_on:
-            st.session_state.messages.append({"role": "assistant", "error": str(first_exc)})
+            # never leave the user at a dead-end red error: give a summary + working suggestions
+            st.session_state.messages.extend(_not_understood_messages(text, session))
         else:
             try:
                 results, commands, explanation = execute_with_ai(session, text, cfg)
                 plan = "AI translated your question into: " + "; ".join(commands) + (f"  ({explanation})" if explanation else "")
                 st.session_state.messages.append({"role": "assistant", "plan": plan})
-            except (LLMError, CommandError) as exc:
-                st.session_state.messages.append({"role": "assistant", "error": f"{first_exc}  |  AI assist: {exc}"})
+            except (LLMError, CommandError):
+                st.session_state.messages.extend(_not_understood_messages(text, session))
                 results = None
-    except Exception as exc:  # never crash the page because of a weird command
-        st.session_state.messages.append({"role": "assistant", "error": f"Something went wrong: {exc}"})
+    except Exception:
+        # never crash the page because of a weird command - show a useful result instead
+        st.session_state.messages.extend(_not_understood_messages(text, session))
+        results = None
     if results:
         for res in results:
             st.session_state.messages.append({"role": "assistant", "result": res})
@@ -260,6 +281,9 @@ _GUIDE_MENU: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
     )),
     ("🔢 Calculate & compare", "calc", (
         ("aggregate", "Total / average / count … by group (or overall)"),
+        ("all_cols", "Sum / average … of every column (all column totals)"),
+        ("all_rows", "Grand total / average of all rows (all numbers together)"),
+        ("best_seller", "Best seller — top product / category by total"),
         ("pivot", "Pivot table — rows × columns"),
         ("correlation", "Correlation between two number columns"),
     )),
@@ -315,7 +339,7 @@ _ALL_GUIDE_ACTIONS: dict[str, str] = {
 }
 
 
-def _guided_builder(session: DataSession) -> None:
+def _guided_builder(session: DataSession, *, expanded: bool = True) -> None:
     """Point-and-click command builder covering every DataButler feature (no typing needed)."""
     df = session.df
     serial = st.session_state.serial
@@ -343,7 +367,7 @@ def _guided_builder(session: DataSession) -> None:
             return ("num", float(num))
         return ("col", sel)
 
-    with st.expander("🧭 Point & click — no typing needed (every feature)", expanded=not st.session_state.messages):
+    with st.expander("🧭 Point & click — no typing needed (every feature)", expanded=expanded):
         st.caption("Choose a category, choose an action, pick your columns from the lists and press **▶ Run**. "
                    "DataButler writes the command for you and shows it in the chat.")
         cat_labels = [lab for lab, _, _ in _GUIDE_MENU]
@@ -399,6 +423,21 @@ def _guided_builder(session: DataSession) -> None:
                 cmd = gd.count_rows()
             else:
                 cmd = gd.aggregate(agg, measure, [group_tokens[x] for x in groups])
+        elif action in {"all_cols", "all_rows"}:
+            agg_labels = [lab for _, lab in gd.AGG_CHOICES]
+            agg_label = st.selectbox("What to calculate?", agg_labels, key=key("allagg"))
+            agg = next(aid for aid, lab in gd.AGG_CHOICES if lab == agg_label)
+            cmd = gd.all_columns(agg) if action == "all_cols" else gd.all_rows(agg)
+        elif action == "best_seller":
+            c1, c2 = st.columns(2)
+            text_cols = [c for c in all_cols if c in others]
+            g_choices = ["✨ Auto-detect (Product, Category, …)"] + text_cols
+            m_choices = ["✨ Auto-detect (best number)"] + numeric_opts
+            g_label = c1.selectbox("Best seller in which group?", g_choices, key=key("best_group"))
+            m_label = c2.selectbox("Ranked by which number?", m_choices, key=key("best_measure"))
+            g_sel = None if g_label.startswith("✨") else g_label
+            m_sel = None if m_label.startswith("✨") else m_label
+            cmd = gd.best_seller(g_sel, m_sel)
         elif action == "pivot":
             c1, c2 = st.columns(2)
             measure = c1.selectbox("Which number column to summarize?", numeric_opts, key=key("pivot_measure"))
@@ -909,7 +948,8 @@ def _cleaning_card(session: DataSession, display_name: str) -> None:
 
 
 def _chat(session: DataSession) -> None:
-    if not st.session_state.messages:
+    empty = not st.session_state.messages
+    if empty:
         st.markdown("##### 👉 Try one of these (one click)")
         sugs = _suggest_commands(session.df)
         cols = st.columns(3)
@@ -917,10 +957,11 @@ def _chat(session: DataSession) -> None:
             if cols[i % 3].button(_suggestion_label(sug), key=f"sug_{i}_{st.session_state.serial}", width="stretch", help=f"Runs: {sug}"):
                 _handle_command(sug)
                 st.rerun()
-        _guided_builder(session)
     for msg in st.session_state.messages:
         with st.chat_message(msg["role"]):
             _render_message(msg)
+    # Always available: expanded before the first answer, collapsed (one click) during the chat
+    _guided_builder(session, expanded=empty)
     prompt = st.chat_input("Type what you want in plain English, e.g. total amount by region  -  or 'help'")
     if prompt:
         _handle_command(prompt)
